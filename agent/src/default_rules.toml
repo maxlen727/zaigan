@@ -1,0 +1,151 @@
+# 内置规则：排在用户 config.toml 里的 [[rule]] 之后，第一个匹配的生效。
+# 字段：
+#   app_id / title  正则（regex-lite 语法，(?i) 忽略大小写），都写则都要匹配
+#   kind            work study meeting create media music game chat browse other
+#   app             显示的应用名（不写则用 .desktop 里的中文名，再不行从 app_id 推）
+#   show            title=显示窗口标题  app=只显示应用名  none=连应用名都藏起来
+#   strip           从标题里删掉的部分（正则）
+# 没有任何规则匹配的窗口：kind=other，显示标题。
+
+# ---------- 必须藏起来的 ----------
+
+[[rule]]
+app_id = "(?i)keepassxc|bitwarden|1password|seahorse|polkit|pinentry"
+kind = "other"
+show = "none"
+
+[[rule]]
+title = "(?i)private browsing|隐私浏览|无痕|incognito|inprivate"
+kind = "browse"
+app = "浏览器"
+show = "app"
+
+# ---------- 开会：只显示软件名，会议标题可能是私事 ----------
+
+[[rule]]
+app_id = "(?i)wemeet|tencent.?meeting|^zoom|feishu|lark|dingtalk|teams-for-linux|^teams$"
+kind = "meeting"
+show = "app"
+
+# ---------- 浏览器里的网站 ----------
+
+[[rule]]
+title = "(?i)_哔哩哔哩_bilibili|_bilibili$|哔哩哔哩"
+kind = "media"
+app = "B站"
+strip = "(?i)_哔哩哔哩_bilibili$|_bilibili$|_哔哩哔哩$"
+
+[[rule]]
+title = "(?i) - YouTube$"
+kind = "media"
+app = "YouTube"
+strip = "(?i) - YouTube$"
+
+[[rule]]
+title = "(?i)爱奇艺|腾讯视频|优酷|netflix|芒果tv|twitch|斗鱼|虎牙"
+kind = "media"
+
+[[rule]]
+title = "(?i)leetcode|力扣|洛谷|codeforces|wikipedia|维基百科|知乎|stack ?overflow|mdn|github"
+kind = "study"
+
+[[rule]]
+app_id = "(?i)^(zen|firefox|librewolf|floorp|chromium|google-chrome|brave-browser|microsoft-edge|vivaldi)"
+kind = "browse"
+
+# ---------- 聊天：只显示软件名，不显示在跟谁聊 ----------
+
+[[rule]]
+app_id = "(?i)^(qq|linuxqq|wechat|com\\.tencent\\.|org\\.telegram|telegramdesktop|discord|vesktop|element|signal)|apps\\.messaging"
+kind = "chat"
+show = "app"
+
+# ---------- AI 对话：对话标题可能很私人，只显示软件名 ----------
+
+[[rule]]
+app_id = "^com\\.anthropic\\.Claude$"
+kind = "work"
+app = "Claude"
+show = "app"
+
+[[rule]]
+app_id = "(?i)^(chatgpt|com\\.google\\.gemini|gemini|alma|workbuddy|cherry-?studio|lmstudio|lm-studio|comfy)"
+kind = "work"
+show = "app"
+
+# ---------- 写代码 ----------
+
+[[rule]]
+app_id = "(?i)^(code|code-oss|codium|com\\.microsoft\\.vscode|cursor|antigravity|qoder|windsurf|trae|dev\\.zed\\.zed|jetbrains-|neovide|org\\.gnome\\.texteditor|org\\.kde\\.(kate|kwrite)|godot|org\\.godotengine|cmake-gui|designer|assistant|linguist)"
+kind = "work"
+strip = " [-—] (Visual Studio Code|Code - OSS|VSCodium|Cursor|Antigravity|Qoder|Windsurf|Trae|Godot Engine|Kate|KWrite)$"
+
+[[rule]]
+app_id = "(?i)^(kitty|foot|footclient|alacritty|com\\.mitchellh\\.ghostty|org\\.wezfurlong\\.wezterm|org\\.kde\\.konsole|org\\.gnome\\.console|org\\.gnome\\.ptyxis|xterm)"
+kind = "work"
+app = "终端"
+show = "app"
+
+[[rule]]
+app_id = "(?i)virt-manager|virt-viewer|filezilla|wireshark|postman|insomnia|dbeaver"
+kind = "work"
+show = "app"
+
+# ---------- 创作：画画、剪视频、直播 ----------
+
+[[rule]]
+app_id = "(?i)^com\\.obsproject|^obs$"
+kind = "create"
+app = "OBS"
+show = "app"
+
+[[rule]]
+app_id = "(?i)vtube|krita|kolourpaint|kdenlive|gimp|inkscape|blender|aseprite|davinci|resolve|shotcut|audacity|ardour|lmms|musescore|pinta"
+kind = "create"
+strip = " [-—] (Krita|Kdenlive|GIMP|Inkscape|Blender|Aseprite|Audacity|KolourPaint)$"
+
+# ---------- 游戏 ----------
+
+[[rule]]
+app_id = "^steam_app_|(?i)^gamescope|minecraft|hmcl|org\\.jackhuang|xmcl|prismlauncher|osu|vrchat|^eden$|ryujinx|yuzu|citra|ppsspp|retroarch|dolphin-emu|pcsx2|rpcs3|^moe\\.launcher"
+kind = "game"
+
+[[rule]]
+app_id = "(?i)^steam$|lutris|heroic|protonplus|amethyst|bottles"
+kind = "game"
+show = "app"
+
+# ---------- 看 / 听 ----------
+
+[[rule]]
+app_id = "(?i)^(mpv|vlc|org\\.videolan\\.vlc|io\\.github\\.celluloid_player\\.celluloid|org\\.kde\\.haruna|io\\.bassi\\.amberol)|tsukimi|jellyfin|kodi|stremio"
+kind = "media"
+
+[[rule]]
+app_id = "(?i)spotify|netease|yesplaymusic|feishin|splayer|musicfox|mygo-music|elisa|lollypop|cider"
+kind = "music"
+show = "app"
+
+# ---------- 学习 ----------
+
+[[rule]]
+app_id = "(?i)obsidian|zotero|okular|evince|org\\.gnome\\.papers|sioyek|zathura|libreoffice|wps|anki|xournal|logseq|typora|marktext|calibre|foliate|koodo"
+kind = "study"
+strip = " [-—] (Obsidian|Okular|Zotero|Typora|Logseq|Xournal\\+\\+|LibreOffice \\w+|WPS \\w+)$"
+
+# ---------- 工具类：标题里常有路径 / 地址 / 文件名，只显示软件名 ----------
+
+[[rule]]
+app_id = "(?i)nautilus|thunar|dolphin|nemo|pcmanfm|yazi|file-?roller|org\\.kde\\.ark|gwenview|loupe|^eog$|^org\\.gnome\\.eog$|^imv|filelight|baobab"
+kind = "other"
+show = "app"
+
+[[rule]]
+app_id = "(?i)^waydroid|rustdesk|remmina|localsend|motrix|clash|nekoray|v2ray|qbittorrent|transmission|kdeconnect"
+kind = "other"
+show = "app"
+
+[[rule]]
+app_id = "(?i)settings|nvidia|nwg-look|qt[56]ct|fcitx|rog-control|ryzen|malcontent|kmenuedit|font|kbd-layout|pavucontrol|blueman|nm-connection|emojier"
+kind = "other"
+show = "app"

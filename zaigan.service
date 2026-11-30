@@ -1,0 +1,13 @@
+[Unit]
+Description=zaigan — 把 niri 当前窗口分享给朋友
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/zaigan run
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,21 @@
+name = "zaigan"
+main = "src/index.js"
+compatibility_date = "2026-09-01"
+
+[vars]
+# 网站名
+SITE_NAME = "心心绪在干吗"
+# 时区（用于时间线和时间显示）
+TZ = "Asia/Shanghai"
+
+[[durable_objects.bindings]]
+name = "PRESENCE"
+class_name = "Presence"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Presence"]
+
+# 秘密值（不写在这里）：
+#   PUSH_TOKEN  本地 agent 推送用      -> npx wrangler secret put PUSH_TOKEN
+#   VIEW_KEY    可选，设了之后朋友要带 ?k=xxx 才能看

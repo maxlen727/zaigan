@@ -1,0 +1,647 @@
+//! zaigan — 把 niri 当前聚焦窗口（过滤隐私后）推到 Cloudflare Worker。
+//!
+//!   zaigan run                      常驻（systemd 用）
+//!   zaigan preview                  打印现在会发出去的内容，不发送
+//!   zaigan note <留言> [--for 2h]   给朋友留一句话
+//!   zaigan note --hidden [--for 2h]  服务器端隐身
+//!   zaigan clear                    清掉手动状态
+//!   zaigan hide / show              本地隐身：不再上传任何窗口信息
+//!   zaigan status                   看看朋友那边看到的样子
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use regex_lite::Regex;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/* ---------------- 配置 ---------------- */
+
+#[derive(Deserialize, Default)]
+struct RawConfig {
+    server: Option<String>,
+    token: Option<String>,
+    idle_seconds: Option<u32>,
+    heartbeat_seconds: Option<u64>,
+    debounce_ms: Option<u64>,
+    music: Option<bool>,
+    #[serde(default)]
+    redact: Vec<String>,
+    #[serde(default)]
+    names: HashMap<String, String>,
+    #[serde(default)]
+    rule: Vec<RawRule>,
+}
+
+#[derive(Deserialize)]
+struct RawRule {
+    app_id: Option<String>,
+    title: Option<String>,
+    kind: String,
+    app: Option<String>,
+    show: Option<String>,
+    strip: Option<String>,
+}
+
+struct Rule {
+    app_id: Option<Regex>,
+    title: Option<Regex>,
+    kind: String,
+    app: Option<String>,
+    show: String,
+    strip: Option<Regex>,
+}
+
+struct Config {
+    server: String,
+    token: String,
+    idle_ms: u32,
+    heartbeat: Duration,
+    debounce: Duration,
+    music: bool,
+    redact: Vec<Regex>,
+    rules: Vec<Rule>,
+    names: HashMap<String, String>,
+    browser_suffix: Regex,
+}
+
+fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .join("zaigan")
+}
+
+fn pause_file() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"))
+        .join("zaigan/hidden")
+}
+
+fn re(s: &str) -> Res<Regex> {
+    Regex::new(s).map_err(|e| format!("正则写错了 `{s}`: {e}").into())
+}
+
+fn compile(r: RawRule) -> Res<Rule> {
+    Ok(Rule {
+        app_id: r.app_id.as_deref().map(re).transpose()?,
+        title: r.title.as_deref().map(re).transpose()?,
+        kind: r.kind,
+        app: r.app,
+        show: r.show.unwrap_or_else(|| "title".into()),
+        strip: r.strip.as_deref().map(re).transpose()?,
+    })
+}
+
+fn load_config() -> Res<Config> {
+    let path = config_dir().join("config.toml");
+    let raw: RawConfig = match std::fs::read_to_string(&path) {
+        Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))?,
+        Err(_) => RawConfig::default(),
+    };
+    let defaults: RawConfig = toml::from_str(include_str!("default_rules.toml"))?;
+    let mut rules = Vec::new();
+    for r in raw.rule.into_iter().chain(defaults.rule) {
+        rules.push(compile(r)?);
+    }
+    let mut names = desktop_names();
+    names.extend(raw.names.into_iter().map(|(k, v)| (k.to_lowercase(), v)));
+    Ok(Config {
+        server: raw.server.unwrap_or_default().trim_end_matches('/').to_string(),
+        token: raw.token.unwrap_or_default(),
+        idle_ms: raw.idle_seconds.unwrap_or(300) * 1000,
+        heartbeat: Duration::from_secs(raw.heartbeat_seconds.unwrap_or(60)),
+        debounce: Duration::from_millis(raw.debounce_ms.unwrap_or(3000)),
+        music: raw.music.unwrap_or(true),
+        redact: raw.redact.iter().map(|s| re(s)).collect::<Res<_>>()?,
+        rules,
+        names,
+        browser_suffix: re(
+            r"\s+[—–-]\s+(Zen Browser|Mozilla Firefox|Firefox|LibreWolf|Floorp|Google Chrome|Chromium|Brave|Microsoft Edge|Vivaldi)$",
+        )?,
+    })
+}
+
+/* ---------------- 分类 ---------------- */
+
+#[derive(Clone, PartialEq, Debug)]
+struct Win {
+    app_id: String,
+    title: String,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct Music {
+    title: String,
+    artist: String,
+}
+
+/// 扫 .desktop 文件，把 app_id / StartupWMClass / steam_app_<id> 映射到（中文）应用名。
+fn desktop_names() -> HashMap<String, String> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let mut dirs = vec![std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"))];
+    let sys = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    dirs.extend(sys.split(':').filter(|d| !d.is_empty()).map(PathBuf::from));
+    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share"));
+    dirs.push(home.join(".local/share/flatpak/exports/share"));
+
+    let mut map = HashMap::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(d.join("applications")) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let (mut name, mut zh, mut zh_cn, mut wm, mut steam) = (None, None, None, None, None);
+            let mut in_entry = false;
+            for line in text.lines() {
+                if line.starts_with('[') {
+                    in_entry = line == "[Desktop Entry]";
+                    continue;
+                }
+                if !in_entry {
+                    continue;
+                }
+                let Some((k, v)) = line.split_once('=') else { continue };
+                let v = v.trim().to_string();
+                match k.trim() {
+                    "Name" => name = Some(v),
+                    "Name[zh_CN]" => zh_cn = Some(v),
+                    "Name[zh]" => zh = Some(v),
+                    "StartupWMClass" => wm = Some(v),
+                    "Exec" => {
+                        steam = v.split("steam://rungameid/").nth(1).map(|r| r.chars().take_while(char::is_ascii_digit).collect::<String>())
+                    }
+                    _ => {}
+                }
+            }
+            let Some(label) = zh_cn.or(zh).or(name).filter(|s| !s.is_empty()) else { continue };
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+            let mut keys = vec![stem];
+            keys.extend(wm.map(|w| w.to_lowercase()));
+            keys.extend(steam.filter(|s| !s.is_empty()).map(|s| format!("steam_app_{s}")));
+            for k in keys {
+                map.entry(k).or_insert_with(|| label.clone()); // 前面的目录（用户自己的）优先
+            }
+        }
+    }
+    map
+}
+
+fn pretty_app(cfg: &Config, app_id: &str) -> String {
+    if let Some(n) = cfg.names.get(&app_id.to_lowercase()) {
+        return n.clone();
+    }
+    let last = app_id.rsplit('.').next().unwrap_or(app_id);
+    let last = last.trim_start_matches("steam_app_");
+    let mut c = last.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => "某个应用".into(),
+    }
+}
+
+fn classify(cfg: &Config, win: Option<&Win>, idle: bool, hidden: bool, music: Option<&Music>) -> Value {
+    if hidden {
+        return json!({ "kind": "hidden", "app": "", "detail": "" });
+    }
+    if idle {
+        return json!({ "kind": "idle", "app": "", "detail": "" });
+    }
+    let (kind, app, mut detail) = match win {
+        // 什么窗口都没开：多半在发呆，或者人不在电脑边
+        None => ("blank".to_string(), String::new(), String::new()),
+        Some(w) => {
+            let title = cfg.browser_suffix.replace(w.title.trim(), "").to_string();
+            let rule = cfg.rules.iter().find(|r| {
+                r.app_id.as_ref().is_none_or(|x| x.is_match(&w.app_id))
+                    && r.title.as_ref().is_none_or(|x| x.is_match(&title))
+            });
+            let (kind, app, show, title) = match rule {
+                Some(r) => {
+                    let t = match &r.strip {
+                        Some(s) => s.replace_all(&title, "").trim().to_string(),
+                        None => title,
+                    };
+                    (r.kind.clone(), r.app.clone().unwrap_or_else(|| pretty_app(cfg, &w.app_id)), r.show.as_str(), t)
+                }
+                None => ("other".into(), pretty_app(cfg, &w.app_id), "title", title),
+            };
+            let redacted = cfg.redact.iter().any(|r| r.is_match(&title));
+            match show {
+                "none" => (kind, "某个应用".into(), String::new()),
+                "app" => (kind, app, String::new()),
+                _ if redacted => (kind, app, String::new()),
+                _ => (kind, app, title),
+            }
+        }
+    };
+    if detail == app {
+        detail.clear();
+    }
+    let music = music
+        .filter(|m| !cfg.redact.iter().any(|r| r.is_match(&m.title)))
+        // 浏览器里放的视频也会出现在 MPRIS，跟窗口标题重复就不再单独显示
+        .filter(|m| detail.is_empty() || !(detail.contains(&m.title) || m.title.contains(&detail)))
+        .map(|m| json!({ "title": m.title, "artist": m.artist }));
+    let kind = if (kind == "other" || kind == "blank") && music.is_some() { "music".to_string() } else { kind };
+    json!({ "kind": kind, "app": app, "detail": detail, "music": music })
+}
+
+/* ---------------- 数据源 ---------------- */
+
+enum Ev {
+    Focus(Option<Win>),
+    Idle(bool),
+}
+
+fn win_of(v: &Value) -> Option<(u64, Win, bool)> {
+    Some((
+        v.get("id")?.as_u64()?,
+        Win {
+            app_id: v.get("app_id").and_then(Value::as_str).unwrap_or("").to_string(),
+            title: v.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+        },
+        v.get("is_focused").and_then(Value::as_bool).unwrap_or(false),
+    ))
+}
+
+fn niri_thread(tx: Sender<Ev>) {
+    loop {
+        if let Err(e) = niri_stream(&tx) {
+            eprintln!("niri: {e}");
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
+fn niri_stream(tx: &Sender<Ev>) -> Res<()> {
+    let mut child = Command::new("niri")
+        .args(["msg", "--json", "event-stream"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let out = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    let mut wins: HashMap<u64, Win> = HashMap::new();
+    let mut focused: Option<u64> = None;
+    let mut last: Option<Option<Win>> = None;
+    for line in out.lines() {
+        let line = line?;
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some((name, ev)) = v.as_object().and_then(|o| o.iter().next()) else { continue };
+        match name.as_str() {
+            "WindowsChanged" => {
+                wins.clear();
+                focused = None;
+                for w in ev["windows"].as_array().into_iter().flatten() {
+                    if let Some((id, w, f)) = win_of(w) {
+                        if f {
+                            focused = Some(id);
+                        }
+                        wins.insert(id, w);
+                    }
+                }
+            }
+            "WindowOpenedOrChanged" => {
+                if let Some((id, w, f)) = win_of(&ev["window"]) {
+                    if f {
+                        focused = Some(id);
+                    }
+                    wins.insert(id, w);
+                }
+            }
+            "WindowClosed" => {
+                if let Some(id) = ev["id"].as_u64() {
+                    wins.remove(&id);
+                    if focused == Some(id) {
+                        focused = None;
+                    }
+                }
+            }
+            "WindowFocusChanged" => focused = ev["id"].as_u64(),
+            _ => continue,
+        }
+        let cur = focused.and_then(|id| wins.get(&id).cloned());
+        if last.as_ref() != Some(&cur) {
+            last = Some(cur.clone());
+            if tx.send(Ev::Focus(cur)).is_err() {
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("event-stream 结束了".into())
+}
+
+mod idle {
+    use super::{Ev, Res};
+    use std::sync::mpsc::Sender;
+    use wayland_client::globals::{GlobalListContents, registry_queue_init};
+    use wayland_client::protocol::{wl_registry, wl_seat::WlSeat};
+    use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
+    use wayland_protocols::ext::idle_notify::v1::client::{
+        ext_idle_notification_v1::{self, ExtIdleNotificationV1},
+        ext_idle_notifier_v1::ExtIdleNotifierV1,
+    };
+
+    struct St(Sender<Ev>);
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for St {
+        fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    delegate_noop!(St: ignore WlSeat);
+    delegate_noop!(St: ExtIdleNotifierV1);
+
+    impl Dispatch<ExtIdleNotificationV1, ()> for St {
+        fn event(st: &mut Self, _: &ExtIdleNotificationV1, ev: ext_idle_notification_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            let _ = match ev {
+                ext_idle_notification_v1::Event::Idled => st.0.send(Ev::Idle(true)),
+                ext_idle_notification_v1::Event::Resumed => st.0.send(Ev::Idle(false)),
+                _ => Ok(()),
+            };
+        }
+    }
+
+    /// 用 ext-idle-notify-v1：超过 timeout 没有键鼠输入就报 idle。
+    /// 视频播放器设置的 idle inhibitor 会被尊重，所以看视频不会被当成离开。
+    pub fn run(timeout_ms: u32, tx: Sender<Ev>) -> Res<()> {
+        let conn = Connection::connect_to_env()?;
+        let (globals, mut queue) = registry_queue_init::<St>(&conn)?;
+        let qh = queue.handle();
+        let seat: WlSeat = globals.bind(&qh, 1..=1, ())?;
+        let notifier: ExtIdleNotifierV1 = globals.bind(&qh, 1..=1, ())?;
+        let _n = notifier.get_idle_notification(timeout_ms, &seat, &qh, ());
+        let mut st = St(tx);
+        loop {
+            queue.blocking_dispatch(&mut st)?;
+        }
+    }
+}
+
+/// 通过 busctl 读 MPRIS，只取正在播放的那个；不发送 URL 等其他字段。
+fn now_playing() -> Option<Music> {
+    let out = Command::new("busctl").args(["--user", "list", "--no-legend"]).output().ok()?;
+    let list = String::from_utf8_lossy(&out.stdout);
+    let get = |svc: &str, prop: &str| -> Option<Value> {
+        let o = Command::new("busctl")
+            .args(["--user", "--json=short", "get-property", svc, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", prop])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        serde_json::from_slice::<Value>(&o.stdout).ok()
+    };
+    for svc in list.lines().filter_map(|l| l.split_whitespace().next()) {
+        if !svc.starts_with("org.mpris.MediaPlayer2.") {
+            continue;
+        }
+        if get(svc, "PlaybackStatus")?.get("data")?.as_str() != Some("Playing") {
+            continue;
+        }
+        let md = get(svc, "Metadata")?;
+        let d = md.get("data")?;
+        let title = d.pointer("/xesam:title/data").and_then(Value::as_str).unwrap_or("").trim();
+        if title.is_empty() {
+            continue;
+        }
+        let artist = d
+            .pointer("/xesam:artist/data")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" / "))
+            .unwrap_or_default();
+        return Some(Music { title: title.to_string(), artist });
+    }
+    None
+}
+
+/* ---------------- 网络 ---------------- */
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .user_agent("zaigan-agent/0.1")
+        .build()
+        .into()
+}
+
+fn post(cfg: &Config, path: &str, body: &Value) -> Res<String> {
+    if cfg.server.is_empty() || cfg.token.is_empty() {
+        return Err(format!("先在 {} 里填 server 和 token", config_dir().join("config.toml").display()).into());
+    }
+    let mut r = agent()
+        .post(format!("{}{}", cfg.server, path))
+        .header("authorization", format!("Bearer {}", cfg.token))
+        .send_json(body)?;
+    Ok(r.body_mut().read_to_string()?)
+}
+
+/* ---------------- 主循环 ---------------- */
+
+fn run(cfg: Config) -> Res<()> {
+    let (tx, rx) = mpsc::channel();
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || niri_thread(tx));
+    }
+    {
+        let tx = tx.clone();
+        let ms = cfg.idle_ms;
+        std::thread::spawn(move || {
+            if let Err(e) = idle::run(ms, tx) {
+                eprintln!("空闲检测不可用: {e}");
+            }
+        });
+    }
+    drop(tx);
+
+    let pause = pause_file();
+    let mut win: Option<Win> = None;
+    let mut idle = false;
+    let mut music: Option<Music> = None;
+    let mut music_at = Instant::now() - Duration::from_secs(3600);
+    let mut sent: Option<Value> = None;
+    let mut pending: Option<(Value, Instant)> = None;
+    let mut next_beat = Instant::now();
+
+    eprintln!("zaigan 启动，推送到 {}", cfg.server);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(Ev::Focus(w)) => win = w,
+            Ok(Ev::Idle(b)) => idle = b,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("数据源线程全挂了".into()),
+        }
+        let hidden = pause.exists();
+        if cfg.music && !hidden && music_at.elapsed() > Duration::from_secs(10) {
+            music = now_playing();
+            music_at = Instant::now();
+        }
+        let payload = classify(&cfg, win.as_ref(), idle, hidden, music.as_ref());
+
+        let due = if sent.as_ref() != Some(&payload) {
+            match &pending {
+                Some((p, t)) if *p == payload => t.elapsed() >= cfg.debounce,
+                _ => {
+                    // 切到 idle / 隐身 立刻发，其他变化等稳定下来
+                    let urgent = matches!(payload["kind"].as_str(), Some("idle" | "hidden"));
+                    pending = Some((payload.clone(), Instant::now()));
+                    urgent
+                }
+            }
+        } else {
+            false
+        };
+
+        if due || Instant::now() >= next_beat {
+            match post(&cfg, "/api/push", &payload) {
+                Ok(_) => {
+                    sent = Some(payload);
+                    pending = None;
+                    next_beat = Instant::now() + cfg.heartbeat;
+                }
+                Err(e) => {
+                    eprintln!("推送失败: {e}");
+                    next_beat = Instant::now() + Duration::from_secs(15);
+                    pending = None;
+                    sent = None;
+                }
+            }
+        }
+    }
+}
+
+fn parse_dur(s: &str) -> Option<u64> {
+    let (mut total, mut num) = (0u64, String::new());
+    for c in s.chars() {
+        match c {
+            '0'..='9' => num.push(c),
+            'h' | 'm' | 's' | 'd' => {
+                let n: u64 = num.parse().ok()?;
+                num.clear();
+                total += n * match c { 'd' => 86400, 'h' => 3600, 'm' => 60, _ => 1 };
+            }
+            _ => return None,
+        }
+    }
+    if !num.is_empty() {
+        total += num.parse::<u64>().ok()? * 60; // 纯数字按分钟
+    }
+    (total > 0).then_some(total * 1000)
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "用法:
+  zaigan run                               常驻运行
+  zaigan preview                           打印现在会发出去的内容（不发送）
+  zaigan test <app_id> [标题]              测试某个窗口会被分成什么类
+  zaigan note <留言> [--for 2h]             给朋友留一句话
+  zaigan note --hidden [--for 2h]          服务器端隐身（窗口仍上传，只是不展示）
+  zaigan clear                             清掉手动状态
+  zaigan hide | show                       本地隐身 / 取消
+  zaigan status                            看朋友看到的样子
+配置: {}",
+        config_dir().join("config.toml").display()
+    );
+    std::process::exit(2)
+}
+
+fn main() {
+    if let Err(e) = real_main() {
+        eprintln!("zaigan: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn real_main() -> Res<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cfg = load_config()?;
+    match args.first().map(String::as_str).unwrap_or("run") {
+        "run" => run(cfg),
+        "preview" => {
+            let o = Command::new("niri").args(["msg", "--json", "focused-window"]).output()?;
+            let v: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+            let win = win_of(&v).map(|(_, w, _)| w);
+            if let Some(w) = &win {
+                println!("原始: [{}] {}", w.app_id, w.title);
+            }
+            let p = classify(&cfg, win.as_ref(), false, pause_file().exists(), now_playing().as_ref());
+            println!("发送: {}", serde_json::to_string_pretty(&p)?);
+            Ok(())
+        }
+        "test" => {
+            // zaigan test <app_id> [标题]：看某个窗口会被分成什么类
+            let app_id = args.get(1).cloned().unwrap_or_else(|| usage());
+            let title = args.get(2..).map(|t| t.join(" ")).unwrap_or_default();
+            let w = Win { app_id, title };
+            let rule = classify(&cfg, Some(&w), false, false, None);
+            println!("{}\t{}\t{}\t{}", w.app_id, rule["kind"].as_str().unwrap_or(""), rule["app"].as_str().unwrap_or(""), rule["detail"].as_str().unwrap_or(""));
+            Ok(())
+        }
+        "note" | "set" => {
+            let mut state = "note";
+            let mut text = Vec::new();
+            let mut until = Value::Null;
+            let mut it = args[1..].iter().peekable();
+            // 兼容旧写法 zaigan set free/busy/dnd/hidden ...
+            if let Some(first) = it.peek().map(|s| s.as_str()) {
+                if ["free", "busy", "dnd"].contains(&first) {
+                    it.next();
+                } else if first == "hidden" {
+                    state = "hidden";
+                    it.next();
+                }
+            }
+            while let Some(a) = it.next() {
+                if a == "--hidden" {
+                    state = "hidden";
+                } else if a == "--for" {
+                    let ms = it.next().and_then(|d| parse_dur(d)).ok_or("--for 后面写时长，比如 30m / 2h / 1h30m")?;
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+                    until = json!(now + ms);
+                } else {
+                    text.push(a.as_str());
+                }
+            }
+            if state == "note" && text.is_empty() {
+                usage();
+            }
+            println!("{}", post(&cfg, "/api/manual", &json!({ "state": state, "text": text.join(" "), "until": until }))?);
+            Ok(())
+        }
+        "clear" => {
+            println!("{}", post(&cfg, "/api/manual", &json!({ "clear": true }))?);
+            Ok(())
+        }
+        "hide" => {
+            let p = pause_file();
+            std::fs::create_dir_all(p.parent().unwrap())?;
+            std::fs::write(&p, "")?;
+            println!("已隐身：不再上传窗口信息（zaigan show 恢复）");
+            Ok(())
+        }
+        "show" => {
+            let _ = std::fs::remove_file(pause_file());
+            println!("已恢复上传");
+            Ok(())
+        }
+        "status" => {
+            let mut r = agent()
+                .get(format!("{}/txt", cfg.server))
+                .header("authorization", format!("Bearer {}", cfg.token))
+                .call()?;
+            print!("{}", r.body_mut().read_to_string()?);
+            Ok(())
+        }
+        _ => usage(),
+    }
+}
