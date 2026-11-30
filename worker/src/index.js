@@ -3,6 +3,8 @@ import { PAGE } from "./page.js";
 
 const OFFLINE_MS = 3 * 60 * 1000; // 3 分钟没心跳 = 离线
 const KEEP_MS = 48 * 3600 * 1000; // 时间线保留 48 小时
+const RECENT_MS = 5 * 60 * 1000; // 「刚刚在干吗」展示最近 5 分钟
+const RECENT_KEEP_MS = 10 * 60 * 1000; // 带标题的最近记录最多留 10 分钟就删
 const MAX_STR = 200;
 
 /*
@@ -44,6 +46,15 @@ export class Presence extends DurableObject {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS seg (start INTEGER, end INTEGER, kind TEXT, app TEXT)",
     );
+    // 最近做过的事，按「应用 + 标题」切分；含标题，所以只留 10 分钟
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS recent (start INTEGER, end INTEGER, kind TEXT, app TEXT, detail TEXT)",
+    );
+  }
+
+  manualNow(now) {
+    const m = this.get("manual");
+    return m && m.until && m.until < now ? null : m;
   }
 
   get(k) {
@@ -57,7 +68,7 @@ export class Presence extends DurableObject {
   push(b) {
     const now = Date.now();
     const kind = KINDS[b.kind] ? b.kind : "other";
-    const next = {
+    let next = {
       kind,
       app: clip(b.app),
       detail: clip(b.detail),
@@ -66,6 +77,8 @@ export class Presence extends DurableObject {
           ? { title: clip(b.music.title), artist: clip(b.music.artist) }
           : null,
     };
+    // 服务器端隐身期间收到的内容直接丢掉，免得隐身结束后在时间线 / 最近记录里露出来
+    if (this.manualNow(now)?.state === "hidden") next = { kind: "hidden", app: "", detail: "", music: null };
     const cur = this.get("cur");
     const gap = cur ? now - cur.seen > OFFLINE_MS : true;
     const same = cur && !gap && cur.kind === next.kind && cur.app === next.app;
@@ -76,9 +89,22 @@ export class Presence extends DurableObject {
       }
     }
     // 同一个 app 内切换标题时，detailSince 记录这一条标题开始的时间
-    const detailSince = same && cur.detail === next.detail ? cur.detailSince : now;
+    const detailSame = same && cur.detail === next.detail;
+    if (next.kind === "hidden") {
+      this.sql.exec("DELETE FROM recent"); // 一隐身就把带标题的最近记录全清掉
+    } else if (cur && !detailSame && cur.kind !== "hidden") {
+      const end = gap ? cur.seen : now;
+      if (end - cur.detailSince >= 5_000) {
+        this.sql.exec(
+          "INSERT INTO recent VALUES (?, ?, ?, ?, ?)",
+          cur.detailSince, end, cur.kind, cur.app, cur.detail,
+        );
+      }
+    }
+    const detailSince = detailSame ? cur.detailSince : now;
     this.put("cur", { ...next, since: same ? cur.since : now, detailSince, seen: now });
     this.sql.exec("DELETE FROM seg WHERE end < ?", now - KEEP_MS);
+    this.sql.exec("DELETE FROM recent WHERE end < ?", now - RECENT_KEEP_MS);
     return { ok: true };
   }
 
@@ -97,8 +123,7 @@ export class Presence extends DurableObject {
   status() {
     const now = Date.now();
     const cur = this.get("cur");
-    let manual = this.get("manual");
-    if (manual && manual.until && manual.until < now) manual = null;
+    const manual = this.manualNow(now);
 
     const online = !!cur && now - cur.seen <= OFFLINE_MS;
     const hidden = manual?.state === "hidden" || (online && cur?.kind === "hidden");
@@ -124,10 +149,22 @@ export class Presence extends DurableObject {
         music: hidden ? null : cur.music,
       };
     }
+    // 刚刚在干吗：最近 5 分钟里、当前这件事之前做过的，新的在前
+    const recent = hidden
+      ? []
+      : this.sql
+          .exec("SELECT start, end, kind, app, detail FROM recent WHERE end > ? ORDER BY start DESC LIMIT 12", now - RECENT_MS)
+          .toArray()
+          .map((r) => {
+            const k = KINDS[r.kind] || KINDS.other;
+            return { start: r.start, end: r.end, kind: r.kind, ...phrase(r.kind, r.app), detail: r.detail, detailShort: r.detail ? k.short || "" : "" };
+          });
+
     return {
       now,
       online,
       lastSeen: cur?.seen ?? null,
+      recent,
       note: manual?.text ? { text: manual.text, until: manual.until } : null,
       current,
       kinds: Object.fromEntries(Object.entries(KINDS).map(([k, v]) => [k, v.tl])),
@@ -156,6 +193,9 @@ function ago(ms) {
   const h = Math.floor(m / 60);
   return `${h} 小时 ${m % 60} 分钟`;
 }
+
+// 时长：不到一分钟按秒算
+const lasted = (ms) => (ms < 60000 ? `${Math.max(1, Math.round(ms / 1000))} 秒` : ago(ms));
 
 function hhmm(t, tz) {
   return new Date(t).toLocaleTimeString("zh-CN", { timeZone: tz, hour: "2-digit", minute: "2-digit", hour12: false });
@@ -187,6 +227,15 @@ function textView(s, env, color) {
     if (s.lastSeen) row("最后在线", `${ago(s.now - s.lastSeen)}前（${hhmm(s.lastSeen, env.TZ)}）`);
   }
   if (s.note) row("留言", s.note.text + (s.note.until ? `${c.d}（到 ${hhmm(s.note.until, env.TZ)}）${c.r}` : ""));
+
+  if (s.recent?.length) {
+    L.push("");
+    L.push(`  ${c.d}刚刚（最近 5 分钟）${c.r}`);
+    for (const r of s.recent) {
+      const what = r.app ? `${r.pre} ${r.app}${r.post ? " " + r.post : ""}` : r.text;
+      L.push(`  ${c.d}${hhmm(r.start, env.TZ)}${c.r}  ${what}${r.detail ? `${c.d} · ${r.detail}${c.r}` : ""}${c.d}  ${lasted(r.end - r.start)}${c.r}`);
+    }
+  }
 
   // 最近 12 小时，每格 15 分钟
   const cells = 48, span = 15 * 60000;

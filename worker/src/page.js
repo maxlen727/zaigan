@@ -54,6 +54,18 @@ dt{font-size:11px;letter-spacing:.18em;color:var(--mute)}
 dd{margin:4px 0 0;font-size:15px;word-break:break-word}
 dl:empty{display:none}
 
+section.recent{margin-top:48px}
+section.recent h2{font-size:11px;letter-spacing:.18em;color:var(--mute);font-weight:400;margin:0 0 10px}
+.recent ol{list-style:none;margin:0;padding:0;border-top:1px solid var(--rule)}
+.recent li{display:grid;grid-template-columns:3.4em 1fr auto;gap:4px 14px;align-items:baseline;padding:10px 0;border-bottom:1px solid var(--rule)}
+.recent .t{font-size:12px;color:var(--mute)}
+.recent .w{font-family:"Noto Serif SC",serif;font-size:16px;color:var(--mute);min-width:0}
+.recent .w b{color:var(--ink);font-weight:700}
+.recent .d{grid-column:2/4;font-size:12px;color:var(--mute);word-break:break-word;margin-top:-2px}
+.recent .d i{font-style:normal;letter-spacing:.1em;margin-right:8px;opacity:.8}
+.recent .len{font-size:12px;color:var(--mute);white-space:nowrap}
+.recent li.empty{display:block;font-size:13px;color:var(--mute)}
+
 section.tl{margin-top:56px}
 section.tl h2{font-size:11px;letter-spacing:.18em;color:var(--mute);font-weight:400;margin:0 0 10px}
 .bar{position:relative;height:40px;background:var(--card);border-radius:3px;overflow:hidden}
@@ -76,6 +88,10 @@ code{background:var(--card);padding:2px 6px;border-radius:3px}
   <p class="sub" id="sub"></p>
   <div class="detail" id="detail" hidden><div class="lab" id="detLab"></div><div class="val" id="detVal"></div></div>
   <dl id="meta"></dl>
+  <section class="recent" id="recentSec" hidden>
+    <h2>刚刚在干吗 · 最近 5 分钟</h2>
+    <ol id="recent"></ol>
+  </section>
   <section class="tl">
     <h2>过去 24 小时</h2>
     <div class="bar" id="bar"></div>
@@ -96,6 +112,38 @@ function dur(ms){const m=Math.floor(ms/60000);if(m<1)return"不到 1 分钟";if(
 function hm(t){return new Date(t).toLocaleTimeString("zh-CN",{timeZone:S?.tz||undefined,hour:"2-digit",minute:"2-digit",hour12:false})}
 function now(){return S ? S.now + (Date.now()-fetchedAt) : Date.now()}
 function cell(k,v){const d=document.createElement("div");const t=document.createElement("dt");t.textContent=k;const e=document.createElement("dd");e.textContent=v;d.append(t,e);return d}
+
+function span(ms){return ms < 60000 ? Math.max(1, Math.round(ms/1000)) + " 秒" : dur(ms)}
+
+// 刚刚在干吗：只在数据刷新时重画（列表里的时长是固定的，不需要每秒更新）
+let recentAt = 0;
+function recent(){
+  if (!S || recentAt === S.now) return;
+  recentAt = S.now;
+  const list = S.recent || [], sec = $("recentSec"), ol = $("recent");
+  sec.hidden = !list.length && !(S.online && S.current && S.current.kind !== "hidden");
+  ol.textContent = "";
+  if (!list.length) {
+    const li = document.createElement("li"); li.className = "empty";
+    li.textContent = "这 5 分钟里一直在做上面这件事";
+    ol.append(li); return;
+  }
+  for (const r of list) {
+    const li = document.createElement("li");
+    const t = document.createElement("span"); t.className = "t"; t.textContent = hm(r.start);
+    const w = document.createElement("span"); w.className = "w";
+    if (r.app) { const b = document.createElement("b"); b.textContent = r.app; w.append(r.pre + " ", b, r.post ? " " + r.post : ""); }
+    else w.textContent = r.text;
+    const len = document.createElement("span"); len.className = "len"; len.textContent = span(r.end - r.start);
+    li.append(t, w, len);
+    if (r.detail) {
+      const d = document.createElement("span"); d.className = "d";
+      const lab = document.createElement("i"); lab.textContent = r.detailShort || "窗口";
+      d.append(lab, r.detail); li.append(d);
+    }
+    ol.append(li);
+  }
+}
 
 function render(){
   if(!S) return;
@@ -127,6 +175,7 @@ function render(){
   }
   if (!S.online && S.lastSeen) m.append(cell("最后在线", hm(S.lastSeen)));
   $("upd").textContent = "数据更新于 " + hm(S.now);
+  recent();
 }
 
 function timeline(){
