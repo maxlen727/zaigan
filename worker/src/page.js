@@ -208,8 +208,13 @@ async function load(){
   try { const r = await fetch(api, {cache:"no-store"}); if (!r.ok) throw 0; S = await r.json(); fetchedAt = Date.now(); render(); timeline(); }
   catch { $("upd").textContent = "连不上服务器，稍后重试"; }
 }
-load(); setInterval(load, 15000); setInterval(render, 1000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+// 只在页面可见时每 15 秒拉一次；切到后台就停，切回来立刻刷新（省 Cloudflare 免费额度）
+let timer = null;
+function startPolling(){ if (timer) return; load(); timer = setInterval(load, 15000); }
+function stopPolling(){ clearInterval(timer); timer = null; }
+document.addEventListener("visibilitychange", () => document.hidden ? stopPolling() : startPolling());
+if (!document.hidden) startPolling();
+setInterval(render, 1000);
 </script>
 </body>
 </html>`;

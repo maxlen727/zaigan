@@ -38,31 +38,74 @@ function phrase(kind, app) {
   return { pre: k.pre, app, post: k.post, sub: "" };
 }
 
+const PRUNE_EVERY_MS = 10 * 60 * 1000; // 过期数据最多每 10 分钟清一次
+
+/*
+ * 存储层说明（为了省 SQLite 的「读行数」免费额度：每天 500 万行）
+ * - seg / recent 都按 end 建索引，清理和查询只碰需要的行
+ * - 对象在内存里时，kv、时间线、最近记录都直接用内存副本；只有冷启动时读一次库
+ *   （agent 每分钟一次心跳，对象基本一直在内存里）
+ * - 写操作同时更新库和内存副本
+ */
 export class Presence extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
-    this.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)");
-    this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS seg (start INTEGER, end INTEGER, kind TEXT, app TEXT)",
-    );
+    this.stats = { rowsRead: 0, rowsWritten: 0 }; // 自这个对象载入内存以来的累计，调试用
+    this.q("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)");
+    this.q("CREATE TABLE IF NOT EXISTS seg (start INTEGER, end INTEGER, kind TEXT, app TEXT)");
     // 最近做过的事，按「应用 + 标题」切分；含标题，所以只留 10 分钟
-    this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS recent (start INTEGER, end INTEGER, kind TEXT, app TEXT, detail TEXT)",
-    );
+    this.q("CREATE TABLE IF NOT EXISTS recent (start INTEGER, end INTEGER, kind TEXT, app TEXT, detail TEXT)");
+    this.q("CREATE INDEX IF NOT EXISTS seg_end ON seg(end)");
+    this.q("CREATE INDEX IF NOT EXISTS recent_end ON recent(end)");
+    this.kvMemo = new Map();
+    this.segs = null; // 内存里的时间线（48 小时内），按 start 排序
+    this.recentRows = null; // 内存里的最近记录（10 分钟内）
+    this.lastPrune = 0;
+  }
+
+  // 执行 SQL 并累计读写行数
+  q(sql, ...args) {
+    const cur = this.sql.exec(sql, ...args);
+    const rows = cur.toArray();
+    this.stats.rowsRead += cur.rowsRead;
+    this.stats.rowsWritten += cur.rowsWritten;
+    return rows;
+  }
+
+  get(k) {
+    if (!this.kvMemo.has(k)) {
+      const r = this.q("SELECT v FROM kv WHERE k = ?", k)[0];
+      this.kvMemo.set(k, r ? JSON.parse(r.v) : null);
+    }
+    return this.kvMemo.get(k);
+  }
+  put(k, v) {
+    this.q("INSERT OR REPLACE INTO kv VALUES (?, ?)", k, JSON.stringify(v));
+    this.kvMemo.set(k, v);
+  }
+
+  segList(now) {
+    this.segs ??= this.q("SELECT start, end, kind, app FROM seg WHERE end > ? ORDER BY start", now - KEEP_MS);
+    return this.segs;
+  }
+  recentList(now) {
+    this.recentRows ??= this.q("SELECT start, end, kind, app, detail FROM recent WHERE end > ? ORDER BY start", now - RECENT_KEEP_MS);
+    return this.recentRows;
+  }
+
+  prune(now) {
+    if (now - this.lastPrune < PRUNE_EVERY_MS) return;
+    this.lastPrune = now;
+    this.q("DELETE FROM seg WHERE end < ?", now - KEEP_MS);
+    this.q("DELETE FROM recent WHERE end < ?", now - RECENT_KEEP_MS);
+    if (this.segs) this.segs = this.segs.filter((r) => r.end >= now - KEEP_MS);
+    if (this.recentRows) this.recentRows = this.recentRows.filter((r) => r.end >= now - RECENT_KEEP_MS);
   }
 
   manualNow(now) {
     const m = this.get("manual");
     return m && m.until && m.until < now ? null : m;
-  }
-
-  get(k) {
-    const r = this.sql.exec("SELECT v FROM kv WHERE k = ?", k).toArray()[0];
-    return r ? JSON.parse(r.v) : null;
-  }
-  put(k, v) {
-    this.sql.exec("INSERT OR REPLACE INTO kv VALUES (?, ?)", k, JSON.stringify(v));
   }
 
   push(b) {
@@ -85,26 +128,30 @@ export class Presence extends DurableObject {
     if (cur && !same) {
       const end = gap ? cur.seen : now;
       if (end - cur.since >= 15_000) {
-        this.sql.exec("INSERT INTO seg VALUES (?, ?, ?, ?)", cur.since, end, cur.kind, cur.app);
+        const row = { start: cur.since, end, kind: cur.kind, app: cur.app };
+        this.segList(now); // 确保内存副本已载入，再追加
+        this.q("INSERT INTO seg VALUES (?, ?, ?, ?)", row.start, row.end, row.kind, row.app);
+        this.segs.push(row);
       }
     }
     // 同一个 app 内切换标题时，detailSince 记录这一条标题开始的时间
     const detailSame = same && cur.detail === next.detail;
     if (next.kind === "hidden") {
-      this.sql.exec("DELETE FROM recent"); // 一隐身就把带标题的最近记录全清掉
+      // 一隐身就把带标题的最近记录全清掉
+      if (this.recentRows === null || this.recentRows.length) this.q("DELETE FROM recent");
+      this.recentRows = [];
     } else if (cur && !detailSame && cur.kind !== "hidden") {
       const end = gap ? cur.seen : now;
       if (end - cur.detailSince >= 5_000) {
-        this.sql.exec(
-          "INSERT INTO recent VALUES (?, ?, ?, ?, ?)",
-          cur.detailSince, end, cur.kind, cur.app, cur.detail,
-        );
+        const row = { start: cur.detailSince, end, kind: cur.kind, app: cur.app, detail: cur.detail };
+        this.recentList(now);
+        this.q("INSERT INTO recent VALUES (?, ?, ?, ?, ?)", row.start, row.end, row.kind, row.app, row.detail);
+        this.recentRows.push(row);
       }
     }
     const detailSince = detailSame ? cur.detailSince : now;
     this.put("cur", { ...next, since: same ? cur.since : now, detailSince, seen: now });
-    this.sql.exec("DELETE FROM seg WHERE end < ?", now - KEEP_MS);
-    this.sql.exec("DELETE FROM recent WHERE end < ?", now - RECENT_KEEP_MS);
+    this.prune(now);
     return { ok: true };
   }
 
@@ -128,9 +175,7 @@ export class Presence extends DurableObject {
     const online = !!cur && now - cur.seen <= OFFLINE_MS;
     const hidden = manual?.state === "hidden" || (online && cur?.kind === "hidden");
 
-    const segs = this.sql
-      .exec("SELECT start, end, kind, app FROM seg WHERE end > ? ORDER BY start", now - 24 * 3600 * 1000)
-      .toArray();
+    const segs = this.segList(now).filter((r) => r.end > now - 24 * 3600 * 1000);
     if (cur) segs.push({ start: cur.since, end: online ? now : cur.seen, kind: cur.kind, app: cur.app });
 
     let current = null;
@@ -152,9 +197,10 @@ export class Presence extends DurableObject {
     // 刚刚在干吗：最近 5 分钟里、当前这件事之前做过的，新的在前
     const recent = hidden
       ? []
-      : this.sql
-          .exec("SELECT start, end, kind, app, detail FROM recent WHERE end > ? ORDER BY start DESC LIMIT 12", now - RECENT_MS)
-          .toArray()
+      : this.recentList(now)
+          .filter((r) => r.end > now - RECENT_MS)
+          .slice(-12)
+          .reverse()
           .map((r) => {
             const k = KINDS[r.kind] || KINDS.other;
             return { start: r.start, end: r.end, kind: r.kind, ...phrase(r.kind, r.app), detail: r.detail, detailShort: r.detail ? k.short || "" : "" };
@@ -165,6 +211,7 @@ export class Presence extends DurableObject {
       online,
       lastSeen: cur?.seen ?? null,
       recent,
+      ...(this.env.DEBUG_STATS ? { _stats: this.stats } : {}),
       note: manual?.text ? { text: manual.text, until: manual.until } : null,
       current,
       kinds: Object.fromEntries(Object.entries(KINDS).map(([k, v]) => [k, v.tl])),

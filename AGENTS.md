@@ -69,6 +69,8 @@ bash -n install.sh
 
 **手柄检测只能读手柄。** 用户可能在 `input` 组里、能读所有输入设备，所以必须只打开 udev 标了 `ID_INPUT_JOYSTICK=1` 的设备，只产出「有没有动作」，不能记录或上传按了什么，更不能碰键盘鼠标。
 
+**Worker 省额度。** 免费计划每天 SQLite 只能读 500 万行，按扫描行数计费，所以：所有 SQL 走 `Presence.q()`（顺便统计读写行数）；按时间过滤的列要有索引；`status()` 这种高频路径只能读内存副本（`kvMemo`、`segs`、`recentRows`），写的时候同步更新副本；清理过期数据走 `prune()`，限频 10 分钟。改了存储层要实测：`worker/.dev.vars` 加 `DEBUG_STATS=1`，`/json` 会多一个 `_stats`（对象载入内存以来累计的读写行数），确认刷新页面不读库、每次推送只读个位数行。网页不可见时不要轮询。
+
 **agent 不轮询。** 每个数据源一个线程，阻塞在「等事件」上（socket、Wayland、设备 fd、inotify、D-Bus 信号），通过 channel 通知主循环；主循环用 `recv_timeout` 睡到下一个确定的截止时间（心跳、防抖、手柄活动过期、音乐信号合并），不要加固定间隔的 tick 或 `sleep` 循环。高频事件源要自己限流（参考手柄：发出一次活动后歇 1 秒）。改完用 `/proc/<pid>/task/*/status` 的 `ctxt_switches` 量一下唤醒次数，闲置时应在每分钟个位数。
 
 **agent 保持轻。** 不引入异步运行时、不截图、不常驻额外的大子进程；新依赖要有充分理由。`RawConfig` 不要加 `deny_unknown_fields`：`install.sh` 会往同一个配置文件写 `site_name`，旧配置里也可能有已经废弃的字段。
