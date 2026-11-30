@@ -1,8 +1,9 @@
 # 内置规则：排在用户 config.toml 里的 [[rule]] 之后，第一个匹配的生效。
 # 字段：
 #   app_id / title  正则（regex-lite 语法，(?i) 忽略大小写），都写则都要匹配
-#   kind            work study meeting create media music game chat browse other
+#   kind            work study meeting create media music game chat social browse other
 #   app             显示的应用名（不写则用 .desktop 里的中文名，再不行从 app_id 推）
+#                   可以用 $1 引用 title 正则的捕获组
 #   show            title=显示窗口标题  app=只显示应用名  none=连应用名都藏起来
 #   strip           从标题里删掉的部分（正则）
 # 没有任何规则匹配的窗口：kind=other，显示标题。
@@ -25,6 +26,51 @@ show = "app"
 [[rule]]
 app_id = "(?i)wemeet|tencent.?meeting|^zoom|feishu|lark|dingtalk|teams-for-linux|^teams$"
 kind = "meeting"
+show = "app"
+
+# ---------- 网页上的私密内容：只显示站名，标题一律不显示 ----------
+# 这些规则只看标题、不限应用，宁可多藏。标题已经去掉了浏览器后缀和「(5) 」这种未读数。
+# app 里的 $1 表示从 title 正则的第一个括号里取出站名。
+
+# 社交网站：标题是别人的帖子、私信、个人主页
+[[rule]]
+title = "(?i) / (X|Twitter)$|^X 上的|^.+ on (X|Twitter): "
+kind = "social"
+app = "X"
+show = "app"
+
+[[rule]]
+title = "(微博|小红书|抖音|快手|百度贴吧|豆瓣|即刻|知乎)"
+kind = "social"
+app = "$1"
+show = "app"
+
+[[rule]]
+title = "(?i)\\b(Reddit|Bluesky|Instagram|Facebook|Threads|Mastodon|TikTok|Tumblr|LinkedIn|Pixiv)\\b"
+kind = "social"
+app = "$1"
+show = "app"
+
+# 网页版 AI 对话：标题是对话名，可能很私人
+# （ChatGPT 网页版的标题有时只有对话名、没有站名后缀，这种认不出来，介意的话用 redact 或隐身）
+[[rule]]
+title = "(?i)(?:^|\\s[-—|·]\\s)(Grok|ChatGPT|Gemini|Google Gemini|Claude|DeepSeek|Kimi|豆包|通义千问|通义|腾讯元宝|元宝|文心一言|智谱清言|Perplexity|Poe|Copilot|Microsoft Copilot|Le Chat|Mistral|Google AI Studio|NotebookLM|LMArena)$"
+kind = "work"
+app = "$1"
+show = "app"
+
+# 网页邮箱：标题里有邮件主题，Gmail 还带邮箱地址
+[[rule]]
+title = "(?i)[-—|·]\\s*(Gmail|Outlook|Proton Mail|iCloud Mail|Yahoo Mail)$|(QQ邮箱|网易邮箱|163邮箱|126邮箱)"
+kind = "work"
+app = "$1$2"
+show = "app"
+
+# 网页版聊天
+[[rule]]
+title = "(?i)^(Discord|Telegram|WhatsApp|Messenger|Slack)(?:\\s+Web)?(?:\\s[|·-]|$)|[-—|·]\\s*(Discord|Telegram|WhatsApp|Messenger|Slack)$|(微信网页版|企业微信|飞书|钉钉)"
+kind = "chat"
+app = "$1$2$3"
 show = "app"
 
 # ---------- 浏览器里的网站 ----------

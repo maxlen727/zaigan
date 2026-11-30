@@ -75,7 +75,10 @@ struct Config {
     rules: Vec<Rule>,
     names: HashMap<String, String>,
     browser_suffix: Regex,
+    unread_prefix: Regex,
 }
+
+const MAX_DETAIL: usize = 60;
 
 fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -130,6 +133,7 @@ fn load_config() -> Res<Config> {
         redact: raw.redact.iter().map(|s| re(s)).collect::<Res<_>>()?,
         rules,
         names,
+        unread_prefix: re(r"^\(\d+\+?\)\s*")?,
         browser_suffix: re(
             r"\s+[—–-]\s+(Zen Browser|Mozilla Firefox|Firefox|LibreWolf|Floorp|Google Chrome|Chromium|Brave|Microsoft Edge|Vivaldi)$",
         )?,
@@ -233,18 +237,32 @@ fn classify(cfg: &Config, win: Option<&Win>, idle: bool, hidden: bool, music: Op
         // 什么窗口都没开：多半在发呆，或者人不在电脑边
         None => ("blank".to_string(), String::new(), String::new()),
         Some(w) => {
-            let title = cfg.browser_suffix.replace(w.title.trim(), "").to_string();
+            let title = cfg.browser_suffix.replace(w.title.trim(), "");
+            // 去掉标题前面的未读数，比如「(5) 主页 / X」
+            let title = cfg.unread_prefix.replace(&title, "").to_string();
             let rule = cfg.rules.iter().find(|r| {
                 r.app_id.as_ref().is_none_or(|x| x.is_match(&w.app_id))
                     && r.title.as_ref().is_none_or(|x| x.is_match(&title))
             });
             let (kind, app, show, title) = match rule {
                 Some(r) => {
+                    // app 里可以用 $1 之类引用 title 正则的捕获组，比如从「xxx - Grok」取出 Grok
+                    let app = match &r.app {
+                        Some(a) if a.contains('$') => {
+                            let mut out = String::new();
+                            if let Some(c) = r.title.as_ref().and_then(|re| re.captures(&title)) {
+                                c.expand(a, &mut out);
+                            }
+                            if out.trim().is_empty() { pretty_app(cfg, &w.app_id) } else { out.trim().to_string() }
+                        }
+                        Some(a) => a.clone(),
+                        None => pretty_app(cfg, &w.app_id),
+                    };
                     let t = match &r.strip {
                         Some(s) => s.replace_all(&title, "").trim().to_string(),
                         None => title,
                     };
-                    (r.kind.clone(), r.app.clone().unwrap_or_else(|| pretty_app(cfg, &w.app_id)), r.show.as_str(), t)
+                    (r.kind.clone(), app, r.show.as_str(), t)
                 }
                 None => ("other".into(), pretty_app(cfg, &w.app_id), "title", title),
             };
@@ -259,6 +277,10 @@ fn classify(cfg: &Config, win: Option<&Win>, idle: bool, hidden: bool, music: Op
     };
     if detail.to_lowercase() == app.to_lowercase() {
         detail.clear();
+    }
+    // 太长的标题截短（推文、文章标题动辄上百字）
+    if detail.chars().count() > MAX_DETAIL {
+        detail = detail.chars().take(MAX_DETAIL - 1).collect::<String>() + "…";
     }
     let music = music
         .filter(|m| !cfg.redact.iter().any(|r| r.is_match(&m.title)))

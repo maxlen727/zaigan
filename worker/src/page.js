@@ -13,7 +13,7 @@ export const PAGE = (site) => `<!doctype html>
 :root{
   --paper:#f3efe6; --ink:#1b1a17; --mute:#8a8477; --rule:#d6cfbf; --card:#ebe5d8; --accent:#b4502f; --on:#2f7d4f;
   --k-work:#d39a3a; --k-study:#3e6fb0; --k-meeting:#c2453a; --k-create:#e0b23c; --k-media:#b44c7c; --k-music:#d77aa6;
-  --k-game:#4c9a5e; --k-chat:#3ea3a3; --k-browse:#7d8fc7; --k-other:#a9a293; --k-blank:#d9d2c2; --k-idle:#d9d2c2; --k-hidden:#bfb3c9;
+  --k-game:#4c9a5e; --k-chat:#3ea3a3; --k-social:#3b8fd0; --k-browse:#7d8fc7; --k-other:#a9a293; --k-blank:#d9d2c2; --k-idle:#d9d2c2; --k-hidden:#bfb3c9;
   color-scheme:light;
 }
 @media (prefers-color-scheme:dark){:root{
@@ -170,7 +170,7 @@ function render(){
   const m = $("meta"); m.textContent = "";
   if (x) {
     m.append(cell(x.detail ? "这个" + (x.detailShort || "窗口") + "已持续" : "已持续", dur(n - x.detailSince)));
-    if (x.app && x.detailSince !== x.since) m.append(cell("在 " + x.app + " 里一共", dur(n - x.since)));
+    if (x.app && x.detailSince - x.since >= 60000) m.append(cell("在 " + x.app + " 里一共", dur(n - x.since)));
     if (x.music) m.append(cell("正在听", x.music.title + (x.music.artist ? " — " + x.music.artist : "")));
   }
   if (!S.online && S.lastSeen) m.append(cell("最后在线", hm(S.lastSeen)));

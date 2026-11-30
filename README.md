@@ -25,7 +25,7 @@ $ curl zaigan.example.workers.dev
 ## 特点
 
 - **说人话**：按应用分成干活、学习、开会、创作、看视频、听歌、游戏、聊天、上网，显示成「在用 VSCode 干活」「在 B站 看视频」「在玩 Stardew Valley」。窗口全关了是「在发呆」，5 分钟没碰键鼠也没动手柄是「暂时不在电脑边」。
-- **隐私优先**：聊天软件、终端、文件管理器、AI 对话只显示应用名；密码管理器整个藏起来；浏览器隐私窗口只显示「浏览器」；24 小时时间线只存类别和应用名，不存标题；「刚刚在干吗」要用到的带标题记录最多留 10 分钟就自动删除，隐身时立刻清空；音乐只发歌名和歌手，不发 URL。随时可以一键隐身。
+- **隐私优先**：聊天软件、终端、文件管理器、AI 对话只显示应用名；浏览器里的社交网站（X、微博、小红书、Reddit……）、网页版 AI 对话（Grok、ChatGPT、Gemini、DeepSeek……）、网页邮箱和网页聊天也只显示站名，不显示帖子和对话标题；密码管理器整个藏起来；浏览器隐私窗口只显示「浏览器」；24 小时时间线只存类别和应用名，不存标题；「刚刚在干吗」要用到的带标题记录最多留 10 分钟就自动删除，隐身时立刻清空；音乐只发歌名和歌手，不发 URL。随时可以一键隐身。
 - **认得出你装的东西**：读 `.desktop` 文件拿中文应用名，Steam 游戏显示游戏名，Wine/Proton 跑的 `.exe` 算游戏。装了新应用不用重启。
 - **朋友不用装任何东西**：网页或 `curl` 都行，也有 JSON 接口。
 - **你的数据在你自己的 Cloudflare 账号里**，免费额度绰绰有余。
@@ -148,8 +148,8 @@ redact = ["(?i)银行|密码|password"]
 [[rule]]
 app_id = "(?i)^qq$"       # 正则，(?i) 忽略大小写；app_id 用 zaigan preview 看
 title  = "..."            # 可选，标题也要匹配
-kind   = "chat"           # work study meeting create media music game chat browse other
-app    = "QQ"             # 可选，显示的应用名
+kind   = "chat"           # work study meeting create media music game chat social browse other
+app    = "QQ"             # 可选，显示的应用名；可以写 $1 引用 title 正则的捕获组
 show   = "none"           # title = 显示标题，app = 只显示应用名，none = 连应用名都藏
 strip  = " - QQ$"         # 可选，从标题里删掉的部分
 ```
@@ -160,7 +160,7 @@ strip  = " - QQ$"         # 可选，从标题里删掉的部分
 
 - 不用重启：切到一个没见过的窗口时，会自动重新扫一遍 `.desktop` 拿到名字（最多 30 秒一次）。
 - Steam 游戏（`steam_app_*`）和 Wine/Proton 跑的 `.exe` 自动算「在玩」。
-- 其他没有规则匹配的应用显示为「在用 xxx」，**并且会带上窗口标题**。不放心就先 `zaigan preview` 看一眼，再加一条 `show = "app"` 的规则。
+- 其他没有规则匹配的应用、以及浏览器里没被认出来的网站，显示为「在用 xxx」，**并且会带上窗口标题**（超过 60 字会截短）。ChatGPT 网页版有时标题里只有对话名、没有站名，这种认不出来。不放心就先 `zaigan preview` 看一眼，再加一条 `show = "app"` 的规则。
 
 ## 给看的人
 

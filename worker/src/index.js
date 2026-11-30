@@ -23,6 +23,7 @@ const KINDS = {
   music:   { pre: "在用", post: "听歌", text: "在听歌", label: "正在听", short: "歌曲", tl: "听歌" },
   game:    { pre: "在玩", post: "", label: "游戏窗口", short: "窗口", tl: "游戏" },
   chat:    { pre: "在", post: "上聊天", label: "聊天", short: "聊天", tl: "聊天" },
+  social:  { pre: "在刷", post: "", text: "在刷社交网站", label: "正在看的", short: "页面", tl: "刷社交" },
   browse:  { pre: "在用", post: "上网", label: "正在浏览的网页", short: "网页", tl: "上网" },
   other:   { pre: "在用", post: "", label: "当前窗口", short: "窗口", tl: "其他" },
   blank:   { text: "在发呆", sub: "桌面上什么都没开，也可能人不在电脑边", tl: "发呆" },
@@ -230,7 +231,7 @@ export class Presence extends DurableObject {
 const C = { r: "\x1b[0m", b: "\x1b[1m", d: "\x1b[2m", on: "\x1b[32m", off: "\x1b[90m" };
 const KIND_COLOR = {
   work: 33, study: 34, meeting: 31, create: 93, media: 35, music: 95, game: 32,
-  chat: 36, browse: 94, other: 37, blank: 90, idle: 90, hidden: 90,
+  chat: 36, social: 96, browse: 94, other: 37, blank: 90, idle: 90, hidden: 90,
 };
 
 function ago(ms) {
@@ -266,7 +267,7 @@ function textView(s, env, color) {
     if (x.sub) L.push(`  ${c.d}${x.sub}${c.r}`);
     L.push("");
     if (x.detail) row(x.detailShort || "窗口", x.detail);
-    row("持续", ago(s.now - x.detailSince) + (x.detailSince !== x.since && x.app ? `${c.d}（在 ${x.app} 里共 ${ago(s.now - x.since)}）${c.r}` : ""));
+    row("持续", ago(s.now - x.detailSince) + (x.detailSince - x.since >= 60000 && x.app ? `${c.d}（在 ${x.app} 里共 ${ago(s.now - x.since)}）${c.r}` : ""));
     if (x.music) row("在听", `${x.music.title}${x.music.artist ? ` — ${x.music.artist}` : ""}`);
   } else {
     L.push(`  ${c.b}不在线${c.r}`);
@@ -305,7 +306,7 @@ function textView(s, env, color) {
   L.push(`  ${bar}`);
   L.push(`  ${c.d}${hhmm(t0, env.TZ)}${" ".repeat(cells - 9)}现在${c.r}`);
   if (color) {
-    const legend = ["work", "study", "meeting", "create", "media", "game", "chat", "browse", "idle"]
+    const legend = ["work", "study", "meeting", "create", "media", "game", "chat", "social", "browse", "idle"]
       .map((k) => `\x1b[${KIND_COLOR[k]}m█${C.r}${c.d}${KINDS[k].tl}${c.r}`)
       .join(" ");
     L.push(`  ${legend}`);
