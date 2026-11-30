@@ -13,6 +13,7 @@ worker/                 Cloudflare Worker（纯 JS，无构建步骤）
   src/page.js           网页（单个 HTML 模板字符串，内联 CSS/JS）
   wrangler.toml         Worker 配置；vars 只放通用默认值
   .dev.vars.example     Deploy 按钮读它来提示填写 secret
+scripts/fakepad.py      用 uinput 造虚拟手柄，测手柄检测
 install.sh              一键安装 / 更新 / 卸载（agent + 可选部署 Worker）
 zaigan.service          systemd 用户服务，挂在 graphical-session.target
 ```
@@ -50,7 +51,7 @@ bash -n install.sh
    ```
 3. 网页至少看桌面宽度和 375px 手机宽度两种。
 
-改了 agent：`cargo build` 后用 `preview` / `test` 验证；涉及常驻逻辑的，装到 `~/.local/bin/zaigan` 后 `systemctl --user restart zaigan`，看 `journalctl --user -u zaigan`。
+改了 agent：`cargo build` 后用 `preview` / `test` 验证；`ZAIGAN_DEBUG=1 zaigan run` 会打印每次推送的内容和手柄事件（平时不打印，避免把应用名写进日志）。改了手柄检测：一边跑 `ZAIGAN_DEBUG=1 zaigan run`，一边 `python3 -I scripts/fakepad.py`，确认摇杆漂移不触发、推摇杆和按键触发；涉及常驻逻辑的，装到 `~/.local/bin/zaigan` 后 `systemctl --user restart zaigan`，看 `journalctl --user -u zaigan`。
 
 改了规则：对一批真实 app_id 跑 `zaigan test`。可以从 `/usr/share/applications/*.desktop` 的文件名和 `StartupWMClass` 拿样本，注意别让宽泛的正则误伤（曾经 `obs` 匹配到 Obsidian、`eog` 匹配到 GeoGebra）。
 
@@ -65,6 +66,8 @@ bash -n install.sh
 - `worker/src/page.js`：CSS 变量 `--k-<kind>`（浅色，深色模式需要的话也加）
 - `agent/src/default_rules.toml`：头部注释里的 kind 列表，以及对应规则
 - README 的配置说明
+
+**手柄检测只能读手柄。** 用户可能在 `input` 组里、能读所有输入设备，所以必须只打开 udev 标了 `ID_INPUT_JOYSTICK=1` 的设备，只产出「有没有动作」，不能记录或上传按了什么，更不能碰键盘鼠标。
 
 **agent 保持轻。** 不引入异步运行时、不轮询窗口、不截图；新依赖要有充分理由。`RawConfig` 不要加 `deny_unknown_fields`：`install.sh` 会往同一个配置文件写 `site_name`，旧配置里也可能有已经废弃的字段。
 

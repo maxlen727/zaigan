@@ -24,7 +24,7 @@ $ curl zaigan.example.workers.dev
 
 ## 特点
 
-- **说人话**：按应用分成干活、学习、开会、创作、看视频、听歌、游戏、聊天、上网，显示成「在用 VSCode 干活」「在 B站 看视频」「在玩 Stardew Valley」。窗口全关了是「在发呆」，5 分钟没碰键鼠是「暂时不在电脑边」。
+- **说人话**：按应用分成干活、学习、开会、创作、看视频、听歌、游戏、聊天、上网，显示成「在用 VSCode 干活」「在 B站 看视频」「在玩 Stardew Valley」。窗口全关了是「在发呆」，5 分钟没碰键鼠也没动手柄是「暂时不在电脑边」。
 - **隐私优先**：聊天软件、终端、文件管理器、AI 对话只显示应用名；密码管理器整个藏起来；浏览器隐私窗口只显示「浏览器」；时间线历史只存类别和应用名，不存标题；音乐只发歌名和歌手，不发 URL。随时可以一键隐身。
 - **认得出你装的东西**：读 `.desktop` 文件拿中文应用名，Steam 游戏显示游戏名，Wine/Proton 跑的 `.exe` 算游戏。装了新应用不用重启。
 - **朋友不用装任何东西**：网页或 `curl` 都行，也有 JSON 接口。
@@ -42,7 +42,7 @@ agent 是事件驱动的：订阅 niri 的事件流和 Wayland 的空闲通知�
 | 网络 | 窗口变化稳定 3 秒后推一次，另外每 60 秒一次心跳；每次几百字节，连接复用 |
 | 云端 | 一个 Worker + 一个 SQLite Durable Object，Cloudflare 免费计划就够 |
 
-唯一的周期性工作是每 10 秒通过 `busctl` 查一次正在播放的音乐，不需要可以在配置里关掉（`music = false`）。
+唯一的周期性工作是每 10 秒通过 `busctl` 查一次正在播放的音乐（`music = false` 可关），以及每 5 秒看一眼有没有新插上的手柄。
 
 ## 快速开始
 
@@ -109,8 +109,9 @@ zaigan status                       # 看别人看到的样子
 ```toml
 server = "https://zaigan.xxx.workers.dev"
 token  = "..."            # 和 Worker 的 PUSH_TOKEN 一致
-idle_seconds = 300        # 多久没碰键鼠算「暂时不在电脑边」
+idle_seconds = 300        # 多久没碰键鼠、没动手柄算「暂时不在电脑边」
 music = true              # 是否上报正在播放的音乐
+gamepad = true            # 是否把手柄操作算作「在电脑前」
 
 # 标题里出现这些词，就只显示应用名
 redact = ["(?i)银行|密码|password"]
@@ -153,17 +154,20 @@ strip  = " - QQ$"         # 可选，从标题里删掉的部分
 
 **开机会自动启动吗？** 会。服务挂在 `graphical-session.target` 上，niri 通过 systemd 启动时会自动拉起；退出 niri 时一起停。
 
+**用手柄玩游戏会被当成离开吗？** 不会。合成器看不到手柄输入，所以 agent 自己读手柄：只读 udev 标记为手柄（`ID_INPUT_JOYSTICK`）的设备，只判断「有没有动作」，不记录按了什么，也不碰键盘鼠标。摇杆漂移不算，要推过量程的 1/8 才算。支持热插拔、蓝牙手柄和 Steam 虚拟手柄。
+
 **支持别的窗口管理器吗？** 目前只读 niri 的事件流。空闲检测用的是通用的 `ext-idle-notify-v1` 协议，换成别的合成器主要是改「读窗口」那一部分，欢迎 PR。
 
 ## 工作原理
 
 ```
 niri event-stream ──┐
-ext-idle-notify ────┼──> zaigan（Rust，本地）──分类 + 脱敏──> Cloudflare Worker ──> 网页 / curl / JSON
+ext-idle-notify ────┤
+手柄（evdev）───────┼──> zaigan（Rust，本地）──分类 + 脱敏──> Cloudflare Worker ──> 网页 / curl / JSON
 MPRIS（busctl）─────┘                                        └─ SQLite Durable Object：当前状态 + 48 小时时间线
 ```
 
-- `agent/`：本地常驻程序。`niri msg --json event-stream` 拿聚焦窗口，Wayland `ext-idle-notify-v1` 判断空闲（会尊重视频播放器的 idle inhibitor，看视频不算离开），`busctl` 读 MPRIS。
+- `agent/`：本地常驻程序。`niri msg --json event-stream` 拿聚焦窗口，Wayland `ext-idle-notify-v1` 判断键鼠空闲（会尊重视频播放器的 idle inhibitor，看视频不算离开），读手柄设备补上合成器看不到的手柄输入，`busctl` 读 MPRIS。
 - `worker/`：Cloudflare Worker，负责鉴权、存储、渲染网页和文本视图。3 分钟没收到心跳就显示离线。
 - `install.sh`：一键安装 / 更新 / 卸载。
 

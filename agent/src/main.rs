@@ -19,6 +19,10 @@ use regex_lite::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+fn debug() -> bool {
+    std::env::var_os("ZAIGAN_DEBUG").is_some_and(|v| v != "0")
+}
+
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /* ---------------- 配置 ---------------- */
@@ -31,6 +35,7 @@ struct RawConfig {
     heartbeat_seconds: Option<u64>,
     debounce_ms: Option<u64>,
     music: Option<bool>,
+    gamepad: Option<bool>,
     #[serde(default)]
     redact: Vec<String>,
     #[serde(default)]
@@ -65,6 +70,7 @@ struct Config {
     heartbeat: Duration,
     debounce: Duration,
     music: bool,
+    gamepad: bool,
     redact: Vec<Regex>,
     rules: Vec<Rule>,
     names: HashMap<String, String>,
@@ -120,6 +126,7 @@ fn load_config() -> Res<Config> {
         heartbeat: Duration::from_secs(raw.heartbeat_seconds.unwrap_or(60)),
         debounce: Duration::from_millis(raw.debounce_ms.unwrap_or(3000)),
         music: raw.music.unwrap_or(true),
+        gamepad: raw.gamepad.unwrap_or(true),
         redact: raw.redact.iter().map(|s| re(s)).collect::<Res<_>>()?,
         rules,
         names,
@@ -267,6 +274,8 @@ fn classify(cfg: &Config, win: Option<&Win>, idle: bool, hidden: bool, music: Op
 enum Ev {
     Focus(Option<Win>),
     Idle(bool),
+    /// 手柄有动作（合成器看不到手柄输入，要自己读）
+    Pad,
 }
 
 fn win_of(v: &Value) -> Option<(u64, Win, bool)> {
@@ -346,6 +355,116 @@ fn niri_stream(tx: &Sender<Ev>) -> Res<()> {
     let _ = child.kill();
     let _ = child.wait();
     Err("event-stream 结束了".into())
+}
+
+/// 手柄活动检测。
+///
+/// niri 不处理手柄，游戏自己读设备，所以手柄输入不会重置 Wayland 的空闲计时。
+/// 这里只读 udev 标记为 ID_INPUT_JOYSTICK 的设备（systemd 默认给当前用户 uaccess），
+/// 只判断“有没有动作”，不记录任何按键内容；键盘鼠标设备一律不碰。
+mod gamepad {
+    use super::Ev;
+    use std::collections::{HashMap, HashSet};
+    use std::io::Read;
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const EV_KEY: u16 = 1;
+    const EV_ABS: u16 = 3;
+    const ABS_HAT0X: u16 = 0x10;
+    const ABS_HAT3Y: u16 = 0x17;
+    const EVENT_SIZE: usize = 24; // struct input_event（64 位）
+
+    fn joysticks() -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir("/sys/class/input") else { return vec![] };
+        let mut out = Vec::new();
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("event") {
+                continue;
+            }
+            let Ok(dev) = std::fs::read_to_string(e.path().join("dev")) else { continue };
+            let Ok(udev) = std::fs::read_to_string(format!("/run/udev/data/c{}", dev.trim())) else { continue };
+            if udev.lines().any(|l| l == "E:ID_INPUT_JOYSTICK=1") {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    /// 问内核某个轴的真实范围（EVIOCGABS），拿不到就返回 None。
+    fn abs_range(f: &std::fs::File, code: u16) -> Option<(i32, i32)> {
+        use std::os::fd::AsRawFd;
+        // struct input_absinfo { value, minimum, maximum, fuzz, flat, resolution }
+        let mut info = [0i32; 6];
+        let req = 0x8018_4540u64 + code as u64; // _IOR('E', 0x40 + code, input_absinfo)
+        let r = unsafe { libc::ioctl(f.as_raw_fd(), req as _, info.as_mut_ptr()) };
+        (r >= 0 && info[2] > info[1]).then_some((info[1], info[2]))
+    }
+
+    /// 读一个设备直到它被拔掉。
+    /// 按键、十字键算活动；摇杆和扳机要移动超过量程的 1/8 才算，避免漂移一直“在玩”。
+    fn watch(name: String, tx: Sender<Ev>) {
+        let Ok(mut f) = std::fs::File::open(format!("/dev/input/{name}")) else { return };
+        if super::debug() {
+            eprintln!("[debug] 开始监听手柄 {name}");
+        }
+        let mut buf = [0u8; EVENT_SIZE * 64];
+        let mut axes: HashMap<u16, Option<(i32, i32)>> = HashMap::new(); // code -> (步长, 上次算作活动时的值)
+        let mut last_sent = Instant::now() - Duration::from_secs(60);
+        loop {
+            let n = match f.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            let mut active = false;
+            for ev in buf[..n].chunks_exact(EVENT_SIZE) {
+                let ty = u16::from_ne_bytes([ev[16], ev[17]]);
+                let code = u16::from_ne_bytes([ev[18], ev[19]]);
+                let value = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
+                match ty {
+                    EV_KEY => active = true,
+                    EV_ABS if (ABS_HAT0X..=ABS_HAT3Y).contains(&code) => active |= value != 0,
+                    EV_ABS => {
+                        let axis = axes
+                            .entry(code)
+                            .or_insert_with(|| abs_range(&f, code).map(|(lo, hi)| ((hi - lo) / 8, value)));
+                        if let Some((step, last)) = axis {
+                            if (value - *last).abs() >= (*step).max(1) {
+                                *last = value;
+                                active = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if active && last_sent.elapsed() >= Duration::from_secs(1) {
+                last_sent = Instant::now();
+                if tx.send(Ev::Pad).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 每 5 秒看一次有没有新插上的手柄（支持热插拔、蓝牙手柄、Steam 虚拟手柄）。
+    pub fn run(tx: Sender<Ev>) {
+        let watching: Arc<Mutex<HashSet<String>>> = Arc::default();
+        loop {
+            for name in joysticks() {
+                if watching.lock().unwrap().insert(name.clone()) {
+                    let (tx, watching) = (tx.clone(), watching.clone());
+                    std::thread::spawn(move || {
+                        watch(name.clone(), tx);
+                        watching.lock().unwrap().remove(&name);
+                    });
+                }
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
 }
 
 mod idle {
@@ -479,11 +598,16 @@ fn run(mut cfg: Config) -> Res<()> {
             std::thread::sleep(Duration::from_secs(10));
         });
     }
+    if cfg.gamepad {
+        let tx = tx.clone();
+        std::thread::spawn(move || gamepad::run(tx));
+    }
     drop(tx);
 
     let pause = pause_file();
     let mut win: Option<Win> = None;
     let mut idle = false;
+    let mut pad_at: Option<Instant> = None;
     let mut music: Option<Music> = None;
     let mut music_at = Instant::now() - Duration::from_secs(3600);
     let mut sent: Option<Value> = None;
@@ -510,6 +634,12 @@ fn run(mut cfg: Config) -> Res<()> {
                 win = w;
             }
             Ok(Ev::Idle(b)) => idle = b,
+            Ok(Ev::Pad) => {
+                if debug() && pad_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                    eprintln!("[debug] 手柄有动作");
+                }
+                pad_at = Some(Instant::now());
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("数据源线程全挂了".into()),
         }
@@ -534,7 +664,9 @@ fn run(mut cfg: Config) -> Res<()> {
             music = now_playing();
             music_at = Instant::now();
         }
-        let payload = classify(&cfg, win.as_ref(), idle, hidden, music.as_ref());
+        // 键鼠空闲了，但手柄还在动，就不算离开
+        let pad_active = pad_at.is_some_and(|t| t.elapsed() < Duration::from_millis(cfg.idle_ms as u64));
+        let payload = classify(&cfg, win.as_ref(), idle && !pad_active, hidden, music.as_ref());
 
         let due = if sent.as_ref() != Some(&payload) {
             match &pending {
@@ -551,6 +683,9 @@ fn run(mut cfg: Config) -> Res<()> {
         };
 
         if due || Instant::now() >= next_beat {
+            if debug() {
+                eprintln!("[debug] 推送 {payload}");
+            }
             match post(&cfg, "/api/push", &payload) {
                 Ok(_) => {
                     sent = Some(payload);
