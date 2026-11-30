@@ -32,17 +32,27 @@ $ curl zaigan.example.workers.dev
 
 ## 资源占用
 
-agent 是事件驱动的：订阅 niri 的事件流和 Wayland 的空闲通知，不轮询窗口，也不截图。
+agent 完全事件驱动：所有线程都阻塞在「等事件」上，没事发生时整个进程在睡觉。不轮询窗口、不截图、不定时扫描。
 
 | 项目 | 实测 |
 |---|---|
 | 二进制 | 约 2.3 MB，单文件，没有运行时依赖 |
-| 常驻内存 | 约 6–7 MB（RSS），3 个线程 |
-| CPU | 约 0.1%（连续运行 19 分钟累计 1.6 秒 CPU 时间） |
+| 内存 | agent 约 6.5 MB RSS，加上监听音乐的 `busctl monitor` 子进程约 5 MB |
+| 唤醒次数 | 闲着时 1 分钟醒 3 次左右（心跳 + 偶尔的窗口事件）；用手柄狂按（500 次/秒）时约每秒 1 次 |
+| CPU | 闲着时 1 分钟内累计 CPU 时间不到 1 毫秒 |
 | 网络 | 窗口变化稳定 3 秒后推一次，另外每 60 秒一次心跳；每次几百字节，连接复用 |
 | 云端 | 一个 Worker + 一个 SQLite Durable Object，Cloudflare 免费计划就够 |
 
-唯一的周期性工作是每 10 秒通过 `busctl` 查一次正在播放的音乐（`music = false` 可关），以及每 5 秒看一眼有没有新插上的手柄。
+各个数据源怎么做到不轮询：
+
+| 数据 | 方式 |
+|---|---|
+| 当前窗口 | 直接连 niri 的 IPC socket 订阅事件流 |
+| 键鼠空闲 | Wayland `ext-idle-notify-v1`，到点由合成器通知 |
+| 手柄 | 阻塞读手柄设备；读到动作后歇 1 秒再读，玩的时候也最多每秒醒一次；新插的手柄靠 inotify 发现 |
+| 音乐 | 订阅 MPRIS 的 D-Bus 信号（`busctl monitor`），切歌、暂停时才去查 |
+| 配置、隐身开关 | inotify 监听文件变化 |
+| 推送 | 主循环算好下一个要做事的时间点（心跳、防抖到期），一直睡到那时 |
 
 ## 快速开始
 
@@ -164,10 +174,10 @@ strip  = " - QQ$"         # 可选，从标题里删掉的部分
 niri event-stream ──┐
 ext-idle-notify ────┤
 手柄（evdev）───────┼──> zaigan（Rust，本地）──分类 + 脱敏──> Cloudflare Worker ──> 网页 / curl / JSON
-MPRIS（busctl）─────┘                                        └─ SQLite Durable Object：当前状态 + 48 小时时间线
+MPRIS（D-Bus 信号）┘                                        └─ SQLite Durable Object：当前状态 + 48 小时时间线
 ```
 
-- `agent/`：本地常驻程序。`niri msg --json event-stream` 拿聚焦窗口，Wayland `ext-idle-notify-v1` 判断键鼠空闲（会尊重视频播放器的 idle inhibitor，看视频不算离开），读手柄设备补上合成器看不到的手柄输入，`busctl` 读 MPRIS。
+- `agent/`：本地常驻程序。连 niri 的 IPC socket 订阅事件流拿聚焦窗口，Wayland `ext-idle-notify-v1` 判断键鼠空闲（会尊重视频播放器的 idle inhibitor，看视频不算离开），读手柄设备补上合成器看不到的手柄输入，订阅 MPRIS 的 D-Bus 信号拿正在播放的音乐。
 - `worker/`：Cloudflare Worker，负责鉴权、存储、渲染网页和文本视图。3 分钟没收到心跳就显示离线。
 - `install.sh`：一键安装 / 更新 / 卸载。
 

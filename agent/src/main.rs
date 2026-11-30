@@ -276,6 +276,12 @@ enum Ev {
     Idle(bool),
     /// 手柄有动作（合成器看不到手柄输入，要自己读）
     Pad,
+    /// config.toml 被改了
+    Config,
+    /// 本地隐身开关变了（zaigan hide / show）
+    Pause,
+    /// 播放器状态可能变了（MPRIS 信号）
+    Music,
 }
 
 fn win_of(v: &Value) -> Option<(u64, Win, bool)> {
@@ -299,12 +305,11 @@ fn niri_thread(tx: Sender<Ev>) {
 }
 
 fn niri_stream(tx: &Sender<Ev>) -> Res<()> {
-    let mut child = Command::new("niri")
-        .args(["msg", "--json", "event-stream"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let out = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    // 直接连 niri 的 IPC socket 订阅事件流，不用再挂一个 `niri msg` 子进程（那个要占十几 MB）
+    let path = std::env::var_os("NIRI_SOCKET").ok_or("没有 NIRI_SOCKET 环境变量（niri 没在运行？）")?;
+    let mut sock = std::os::unix::net::UnixStream::connect(path)?;
+    std::io::Write::write_all(&mut sock, b"\"EventStream\"\n")?;
+    let out = BufReader::new(sock); // 第一行是 {"Ok":"Handled"}，后面每行一个事件
     let mut wins: HashMap<u64, Win> = HashMap::new();
     let mut focused: Option<u64> = None;
     let mut last: Option<Option<Win>> = None;
@@ -352,9 +357,80 @@ fn niri_stream(tx: &Sender<Ev>) -> Res<()> {
             }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    Err("event-stream 结束了".into())
+    Err("niri 事件流断开了".into())
+}
+
+/// 用 inotify 等某个目录里的文件变化，阻塞等待，不轮询。
+/// `only` 给了文件名就只关心这个文件（编辑器的临时文件不会触发）。
+mod notify {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    pub fn watch(dir: &Path, mask: u32, only: Option<&str>, mut on_change: impl FnMut()) -> std::io::Result<()> {
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut f = unsafe { File::from_raw_fd(fd) }; // 交给 File，drop 时自动 close
+        let c = CString::new(dir.as_os_str().as_bytes())?;
+        if unsafe { libc::inotify_add_watch(fd, c.as_ptr(), mask) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = f.read(&mut buf)?;
+            // struct inotify_event { int wd; u32 mask, cookie, len; char name[len]; }
+            let (mut i, mut hit) = (0, false);
+            while i + 16 <= n {
+                let len = u32::from_ne_bytes(buf[i + 12..i + 16].try_into().unwrap()) as usize;
+                let name = &buf[(i + 16).min(n)..(i + 16 + len).min(n)];
+                let name = name.split(|&b| b == 0).next().unwrap_or(&[]);
+                hit |= only.is_none_or(|o| name == o.as_bytes());
+                i += 16 + len;
+            }
+            if hit {
+                on_change();
+            }
+        }
+    }
+}
+
+/// 订阅 MPRIS 的 D-Bus 信号（播放状态 / 曲目变化、播放器启动退出），有变化才去查，不定时轮询。
+fn music_thread(tx: Sender<Ev>) {
+    loop {
+        let child = Command::new("busctl")
+            .args([
+                "--user",
+                "--json=short",
+                "monitor",
+                "--match",
+                "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'",
+                "--match",
+                "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = child {
+            if let Some(out) = child.stdout.take() {
+                for line in BufReader::new(out).lines() {
+                    if line.is_err() || tx.send(Ev::Music).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if tx.send(Ev::Music).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    }
 }
 
 /// 手柄活动检测。
@@ -445,24 +521,37 @@ mod gamepad {
                 if tx.send(Ev::Pad).is_err() {
                     return;
                 }
+                // 只需要知道“这一秒有没有在玩”，先歇一秒；期间的事件留在内核缓冲区里，满了丢掉也无所谓
+                std::thread::sleep(Duration::from_secs(1));
             }
         }
     }
 
-    /// 每 5 秒看一次有没有新插上的手柄（支持热插拔、蓝牙手柄、Steam 虚拟手柄）。
+    fn scan(tx: &Sender<Ev>, watching: &Arc<Mutex<HashSet<String>>>) {
+        for name in joysticks() {
+            if watching.lock().unwrap().insert(name.clone()) {
+                let (tx, watching) = (tx.clone(), watching.clone());
+                std::thread::spawn(move || {
+                    watch(name.clone(), tx);
+                    watching.lock().unwrap().remove(&name);
+                });
+            }
+        }
+    }
+
+    /// 启动时扫一次，之后靠 inotify 等 /dev/input 里出现新设备（热插拔、蓝牙、Steam 虚拟手柄）。
+    /// udev 打标签和设权限要一点时间，所以新设备出现后隔 1 秒、3 秒各扫一次。
     pub fn run(tx: Sender<Ev>) {
         let watching: Arc<Mutex<HashSet<String>>> = Arc::default();
-        loop {
-            for name in joysticks() {
-                if watching.lock().unwrap().insert(name.clone()) {
-                    let (tx, watching) = (tx.clone(), watching.clone());
-                    std::thread::spawn(move || {
-                        watch(name.clone(), tx);
-                        watching.lock().unwrap().remove(&name);
-                    });
-                }
-            }
-            std::thread::sleep(Duration::from_secs(5));
+        scan(&tx, &watching);
+        let res = super::notify::watch(std::path::Path::new("/dev/input"), libc::IN_CREATE, None, || {
+            std::thread::sleep(Duration::from_secs(1));
+            scan(&tx, &watching);
+            std::thread::sleep(Duration::from_secs(2));
+            scan(&tx, &watching);
+        });
+        if let Err(e) = res {
+            eprintln!("手柄热插拔检测不可用，只认启动时已经插着的手柄: {e}");
         }
     }
 }
@@ -574,10 +663,6 @@ fn post(cfg: &Config, path: &str, body: &Value) -> Res<String> {
 
 /* ---------------- 主循环 ---------------- */
 
-fn config_mtime() -> Option<SystemTime> {
-    std::fs::metadata(config_dir().join("config.toml")).and_then(|m| m.modified()).ok()
-}
-
 fn run(mut cfg: Config) -> Res<()> {
     let (tx, rx) = mpsc::channel();
     {
@@ -602,24 +687,67 @@ fn run(mut cfg: Config) -> Res<()> {
         let tx = tx.clone();
         std::thread::spawn(move || gamepad::run(tx));
     }
+    if cfg.music {
+        let tx = tx.clone();
+        std::thread::spawn(move || music_thread(tx));
+    }
+    {
+        // config.toml 改了就自动重新加载
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_DELETE;
+            if let Err(e) = notify::watch(&config_dir(), mask, Some("config.toml"), || {
+                let _ = tx.send(Ev::Config);
+            }) {
+                eprintln!("配置自动重载不可用（改完需要重启服务）: {e}");
+            }
+        });
+    }
+    let pause = pause_file();
+    {
+        // zaigan hide / show 是另一个进程，靠文件变化通知这边
+        let tx = tx.clone();
+        let dir = pause.parent().unwrap().to_path_buf();
+        let _ = std::fs::create_dir_all(&dir);
+        std::thread::spawn(move || {
+            let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_TO | libc::IN_MOVED_FROM;
+            if let Err(e) = notify::watch(&dir, mask, Some("hidden"), || {
+                let _ = tx.send(Ev::Pause);
+            }) {
+                eprintln!("隐身开关监听不可用: {e}");
+            }
+        });
+    }
     drop(tx);
 
-    let pause = pause_file();
+    let idle_dur = |cfg: &Config| Duration::from_millis(cfg.idle_ms as u64);
     let mut win: Option<Win> = None;
     let mut idle = false;
     let mut pad_at: Option<Instant> = None;
     let mut music: Option<Music> = None;
-    let mut music_at = Instant::now() - Duration::from_secs(3600);
+    let mut music_due: Option<Instant> = cfg.music.then(Instant::now);
     let mut sent: Option<Value> = None;
     let mut pending: Option<(Value, Instant)> = None;
     let mut next_beat = Instant::now();
-    let mut cfg_mtime = config_mtime();
-    let mut cfg_checked = Instant::now();
     let mut reloaded = Instant::now();
 
     eprintln!("zaigan 启动，推送到 {}", cfg.server);
     loop {
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        // 没有事件时一直睡到下一个确实要做事的时间点：心跳、防抖到期、音乐信号合并完、手柄活动过期
+        let now = Instant::now();
+        let mut deadline = next_beat;
+        if let Some((_, t)) = &pending {
+            deadline = deadline.min(*t + cfg.debounce);
+        }
+        if let Some(t) = music_due {
+            deadline = deadline.min(t);
+        }
+        if let (true, Some(t)) = (idle, pad_at) {
+            if t + idle_dur(&cfg) > now {
+                deadline = deadline.min(t + idle_dur(&cfg));
+            }
+        }
+        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
             Ok(Ev::Focus(w)) => {
                 // 新装的应用 / 新游戏：.desktop 里还没读到名字，重新扫一遍（最多 30 秒一次）
                 if let Some(w) = &w {
@@ -640,32 +768,30 @@ fn run(mut cfg: Config) -> Res<()> {
                 }
                 pad_at = Some(Instant::now());
             }
+            Ok(Ev::Config) => match load_config() {
+                Ok(c) => {
+                    cfg = c;
+                    reloaded = Instant::now();
+                    eprintln!("配置已重新加载");
+                }
+                Err(e) => eprintln!("配置有错，继续用旧配置: {e}"),
+            },
+            Ok(Ev::Pause) => {}
+            // 一次切歌会连着来好几个信号，攒 300 毫秒再查一次
+            Ok(Ev::Music) => {
+                music_due.get_or_insert(Instant::now() + Duration::from_millis(300));
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("数据源线程全挂了".into()),
         }
-        // config.toml 改了就自动重新加载，不用重启服务
-        if cfg_checked.elapsed() > Duration::from_secs(5) {
-            cfg_checked = Instant::now();
-            let m = config_mtime();
-            if m != cfg_mtime {
-                cfg_mtime = m;
-                match load_config() {
-                    Ok(c) => {
-                        cfg = c;
-                        reloaded = Instant::now();
-                        eprintln!("配置已重新加载");
-                    }
-                    Err(e) => eprintln!("配置有错，继续用旧配置: {e}"),
-                }
-            }
-        }
+
         let hidden = pause.exists();
-        if cfg.music && !hidden && music_at.elapsed() > Duration::from_secs(10) {
-            music = now_playing();
-            music_at = Instant::now();
+        if music_due.is_some_and(|t| Instant::now() >= t) {
+            music_due = None;
+            music = if cfg.music && !hidden { now_playing() } else { None };
         }
         // 键鼠空闲了，但手柄还在动，就不算离开
-        let pad_active = pad_at.is_some_and(|t| t.elapsed() < Duration::from_millis(cfg.idle_ms as u64));
+        let pad_active = pad_at.is_some_and(|t| t.elapsed() < idle_dur(&cfg));
         let payload = classify(&cfg, win.as_ref(), idle && !pad_active, hidden, music.as_ref());
 
         let due = if sent.as_ref() != Some(&payload) {
@@ -679,6 +805,7 @@ fn run(mut cfg: Config) -> Res<()> {
                 }
             }
         } else {
+            pending = None;
             false
         };
 
