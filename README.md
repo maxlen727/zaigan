@@ -71,3 +71,7 @@ install -Dm755 target/release/zaigan ~/.local/bin/zaigan
 install -Dm644 ../zaigan.service ~/.config/systemd/user/zaigan.service
 systemctl --user enable --now zaigan
 ```
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。

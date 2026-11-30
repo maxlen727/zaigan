@@ -3,6 +3,7 @@ name = "zaigan"
 version = "0.1.0"
 edition = "2024"
 description = "把 niri 当前窗口推给朋友看的小东西"
+license = "MIT"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
