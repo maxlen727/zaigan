@@ -110,6 +110,11 @@ strip = " [-—] (Krita|Kdenlive|GIMP|Inkscape|Blender|Aseprite|Audacity|KolourP
 app_id = "^steam_app_|(?i)^gamescope|minecraft|hmcl|org\\.jackhuang|xmcl|prismlauncher|osu|vrchat|^eden$|ryujinx|yuzu|citra|ppsspp|retroarch|dolphin-emu|pcsx2|rpcs3|^moe\\.launcher"
 kind = "game"
 
+# Wine / Proton 跑的 Windows 程序，窗口类名通常是 xxx.exe，大多是游戏
+[[rule]]
+app_id = "(?i)\\.exe$"
+kind = "game"
+
 [[rule]]
 app_id = "(?i)^steam$|lutris|heroic|protonplus|amethyst|bottles"
 kind = "game"

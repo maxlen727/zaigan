@@ -58,6 +58,13 @@ show = "none"      # title / app / none
 
 内置规则见 `agent/src/default_rules.toml`：聊天软件和终端只显示应用名，密码管理器全藏，浏览器隐私窗口只显示“浏览器”，B站 / YouTube 识别成“在看”。
 
+## 装了新应用 / 新游戏
+
+- 不用重启：切到一个没见过的窗口时，会自动重新扫一遍 `.desktop` 拿到中文名（最多 30 秒一次）。
+- Steam 游戏（`steam_app_*`）和 Wine/Proton 跑的 `.exe` 自动算“在玩”。
+- 其他没有规则匹配的应用算“在用 xxx”，**会显示窗口标题**。不放心就先 `zaigan preview` 看一眼，再在 `config.toml` 里加一条规则。
+- `config.toml` 保存后 5 秒内自动生效（`idle_seconds` 除外，那个要重启服务）。
+
 ## 部署
 
 ```

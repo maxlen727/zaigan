@@ -201,6 +201,11 @@ fn pretty_app(cfg: &Config, app_id: &str) -> String {
     if let Some(n) = cfg.names.get(&app_id.to_lowercase()) {
         return n.clone();
     }
+    // Wine 程序：类名是 xxx.exe，直接去掉后缀
+    let lower = app_id.to_lowercase();
+    if lower.ends_with(".exe") && app_id.len() > 4 {
+        return app_id[..app_id.len() - 4].to_string();
+    }
     let last = app_id.rsplit('.').next().unwrap_or(app_id);
     let last = last.trim_start_matches("steam_app_");
     let mut c = last.chars();
@@ -245,7 +250,7 @@ fn classify(cfg: &Config, win: Option<&Win>, idle: bool, hidden: bool, music: Op
             }
         }
     };
-    if detail == app {
+    if detail.to_lowercase() == app.to_lowercase() {
         detail.clear();
     }
     let music = music
@@ -446,7 +451,11 @@ fn post(cfg: &Config, path: &str, body: &Value) -> Res<String> {
 
 /* ---------------- 主循环 ---------------- */
 
-fn run(cfg: Config) -> Res<()> {
+fn config_mtime() -> Option<SystemTime> {
+    std::fs::metadata(config_dir().join("config.toml")).and_then(|m| m.modified()).ok()
+}
+
+fn run(mut cfg: Config) -> Res<()> {
     let (tx, rx) = mpsc::channel();
     {
         let tx = tx.clone();
@@ -455,10 +464,15 @@ fn run(cfg: Config) -> Res<()> {
     {
         let tx = tx.clone();
         let ms = cfg.idle_ms;
-        std::thread::spawn(move || {
-            if let Err(e) = idle::run(ms, tx) {
-                eprintln!("空闲检测不可用: {e}");
+        // 开机时 Wayland 可能还没准备好，失败了就过一会儿重试
+        std::thread::spawn(move || loop {
+            if let Err(e) = idle::run(ms, tx.clone()) {
+                eprintln!("空闲检测不可用，10 秒后重试: {e}");
             }
+            if tx.send(Ev::Idle(false)).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(10));
         });
     }
     drop(tx);
@@ -471,14 +485,45 @@ fn run(cfg: Config) -> Res<()> {
     let mut sent: Option<Value> = None;
     let mut pending: Option<(Value, Instant)> = None;
     let mut next_beat = Instant::now();
+    let mut cfg_mtime = config_mtime();
+    let mut cfg_checked = Instant::now();
+    let mut reloaded = Instant::now();
 
     eprintln!("zaigan 启动，推送到 {}", cfg.server);
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(Ev::Focus(w)) => win = w,
+            Ok(Ev::Focus(w)) => {
+                // 新装的应用 / 新游戏：.desktop 里还没读到名字，重新扫一遍（最多 30 秒一次）
+                if let Some(w) = &w {
+                    if !cfg.names.contains_key(&w.app_id.to_lowercase()) && reloaded.elapsed() > Duration::from_secs(30) {
+                        match load_config() {
+                            Ok(c) => cfg = c,
+                            Err(e) => eprintln!("重新加载失败: {e}"),
+                        }
+                        reloaded = Instant::now();
+                    }
+                }
+                win = w;
+            }
             Ok(Ev::Idle(b)) => idle = b,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("数据源线程全挂了".into()),
+        }
+        // config.toml 改了就自动重新加载，不用重启服务
+        if cfg_checked.elapsed() > Duration::from_secs(5) {
+            cfg_checked = Instant::now();
+            let m = config_mtime();
+            if m != cfg_mtime {
+                cfg_mtime = m;
+                match load_config() {
+                    Ok(c) => {
+                        cfg = c;
+                        reloaded = Instant::now();
+                        eprintln!("配置已重新加载");
+                    }
+                    Err(e) => eprintln!("配置有错，继续用旧配置: {e}"),
+                }
+            }
         }
         let hidden = pause.exists();
         if cfg.music && !hidden && music_at.elapsed() > Duration::from_secs(10) {
