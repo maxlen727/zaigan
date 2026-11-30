@@ -1,83 +1,173 @@
 # zaigan · 在干吗
 
-心心绪：让朋友看到我现在在电脑上干什么。
+让朋友随时看到你在电脑上干什么：本地一个很小的 Rust 程序盯着 [niri](https://github.com/YaLTeR/niri) 的当前窗口，按规则脱敏后推到你自己的 Cloudflare Worker，朋友打开网页或者直接 `curl` 就能看。
 
-```
-niri event-stream ─┐
-ext-idle-notify ───┼─> zaigan (Rust, 本地) ──隐私过滤──> Cloudflare Worker + Durable Object ──> 网页 / curl
-MPRIS (busctl) ────┘
-```
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/maxlen727/zaigan/tree/main/worker)
 
-- `agent/`：本地常驻程序。监听 niri 聚焦窗口、Wayland 空闲（5 分钟没动键鼠 = 暂时离开，播放视频时的 idle inhibitor 会被尊重）、正在播放的音乐；按规则分类、脱敏后推送。窗口变化防抖 3 秒，另外每 60 秒一次心跳，3 分钟没心跳页面就显示离线。
-- `worker/`：Cloudflare Worker。浏览器打开是网页，`curl` 打开是彩色文本。数据存在 SQLite Durable Object 里，时间线保留 48 小时。
+```console
+$ curl zaigan.example.workers.dev
 
-## 朋友怎么看
+  小明在干吗  ● 在线
 
-```
-curl https://zaigan.<你的子域>.workers.dev
-```
+  在 B站 看视频
 
-或者浏览器直接打开同一个地址。如果设置了 `VIEW_KEY`，链接后面加 `?k=...`。JSON 在 `/json`。
+  视频    【4K】一口气看完 Rust 所有权
+  持续    12 分钟
+  在听    晴天 — 周杰伦
 
-## 自己怎么用
-
-```
-zaigan note 晚上可以开黑 --for 2h      # 给朋友留一句话（显示在页面顶部）
-zaigan note --hidden --for 1h           # 服务器端隐身：照常上传，但不展示
-zaigan clear                            # 清掉留言 / 服务器端隐身
-zaigan hide                             # 本地隐身，完全不上传窗口信息
-zaigan show                             # 恢复
-zaigan preview                          # 看看当前窗口会被发成什么（不发送）
-zaigan test <app_id> [标题]             # 测试某个窗口会被分成什么类
-zaigan status                           # 看朋友那边看到的样子
+  近 12 小时
+  ············████████████████······██████████████████
+  08:30                                          现在
 ```
 
-## 隐私规则
+浏览器打开同一个地址是网页版：大字的当前状态、窗口标题、持续时间、正在听的歌，加一条过去 24 小时的彩色时间线，浅色/深色跟随系统。
 
-`~/.config/zaigan/config.toml`：
+## 特点
+
+- **说人话**：按应用分成干活、学习、开会、创作、看视频、听歌、游戏、聊天、上网，显示成「在用 VSCode 干活」「在 B站 看视频」「在玩 Stardew Valley」。窗口全关了是「在发呆」，5 分钟没碰键鼠是「暂时不在电脑边」。
+- **隐私优先**：聊天软件、终端、文件管理器、AI 对话只显示应用名；密码管理器整个藏起来；浏览器隐私窗口只显示「浏览器」；时间线历史只存类别和应用名，不存标题；音乐只发歌名和歌手，不发 URL。随时可以一键隐身。
+- **认得出你装的东西**：读 `.desktop` 文件拿中文应用名，Steam 游戏显示游戏名，Wine/Proton 跑的 `.exe` 算游戏。装了新应用不用重启。
+- **朋友不用装任何东西**：网页或 `curl` 都行，也有 JSON 接口。
+- **你的数据在你自己的 Cloudflare 账号里**，免费额度绰绰有余。
+
+## 资源占用
+
+agent 是事件驱动的：订阅 niri 的事件流和 Wayland 的空闲通知，不轮询窗口，也不截图。
+
+| 项目 | 实测 |
+|---|---|
+| 二进制 | 约 2.3 MB，单文件，没有运行时依赖 |
+| 常驻内存 | 约 6–7 MB（RSS），3 个线程 |
+| CPU | 约 0.1%（连续运行 19 分钟累计 1.6 秒 CPU 时间） |
+| 网络 | 窗口变化稳定 3 秒后推一次，另外每 60 秒一次心跳；每次几百字节，连接复用 |
+| 云端 | 一个 Worker + 一个 SQLite Durable Object，Cloudflare 免费计划就够 |
+
+唯一的周期性工作是每 10 秒通过 `busctl` 查一次正在播放的音乐，不需要可以在配置里关掉（`music = false`）。
+
+## 快速开始
+
+需要：niri（由 systemd 启动，比如 `niri-session`）、Rust 工具链；用脚本部署 Worker 的话还要 Node.js。
+
+### 方式一：一条命令全搞定
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/maxlen727/zaigan/main/install.sh | bash -s -- --deploy --site-name "小明在干吗"
+```
+
+脚本会：用 wrangler 部署 Worker（第一次会打开浏览器让你登录 Cloudflare）→ 生成推送密钥 → 编译并安装 agent → 写好 `~/.config/zaigan/config.toml` → 注册并启动 systemd 用户服务 → 打印一份「现在会发出去什么」的预览。重复运行就是更新。
+
+### 方式二：先点按钮部署 Worker，再装 agent
+
+1. 点上面的 **Deploy to Cloudflare**，按提示填 `PUSH_TOKEN`（随便一个长随机串，比如 `openssl rand -hex 24` 的输出）和网站名。
+2. 部署完拿到 `https://zaigan.<你的子域>.workers.dev`，然后：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/maxlen727/zaigan/main/install.sh | bash -s -- --server https://zaigan.xxx.workers.dev --token 你的PUSH_TOKEN
+```
+
+### 方式三：让 AI Agent 帮你装
+
+把下面这段直接发给 Claude Code、Codex 之类的编程 Agent：
+
+```text
+帮我安装 https://github.com/maxlen727/zaigan 。
+1. 先确认环境：`niri msg version` 能用、`systemctl --user is-active graphical-session.target` 是 active、有 cargo 和 npm。缺什么告诉我怎么装，不要自己用 sudo。
+2. 克隆仓库到 ~/Projects/zaigan，读 README.md 和 AGENTS.md。
+3. 问我网站想叫什么，然后运行 `./install.sh --deploy --site-name "<我给的名字>"`。登录 Cloudflare 需要我在浏览器里点授权，停下来等我。
+4. 装好后运行 `zaigan preview`，再用 `niri msg --json windows` 看我开着的应用，逐个用 `zaigan test <app_id> <标题>` 检查分类；
+   凡是标题可能带隐私（聊天对象、文件路径、服务器地址、文档名）却会被原样显示的，在 ~/.config/zaigan/config.toml 里加 show = "app" 的规则。
+5. 最后把网页地址和 curl 命令告诉我。
+```
+
+### 卸载
+
+```bash
+~/.local/share/zaigan/src/install.sh --uninstall
+```
+
+（在仓库里就是 `./install.sh --uninstall`。配置文件会保留；Worker 不要了去 Cloudflare 控制台删。）
+
+## 日常使用
+
+```bash
+zaigan note 晚上可以开黑 --for 2h   # 给看的人留一句话，显示在页面顶部；--for 可写 30m / 2h / 1h30m
+zaigan note --hidden --for 1h       # 服务器端隐身：照常上传，但页面上不展示
+zaigan clear                        # 清掉留言 / 服务器端隐身
+zaigan hide                         # 本地隐身：完全不上传窗口信息
+zaigan show                         # 取消本地隐身
+zaigan preview                      # 当前窗口会被发成什么（不发送）
+zaigan test <app_id> [标题]         # 某个窗口会被分成什么类
+zaigan status                       # 看别人看到的样子
+```
+
+想要彻底不让数据离开电脑，用 `hide`；只是暂时不想展示，用 `note --hidden`。
+
+## 配置
+
+`~/.config/zaigan/config.toml`，保存后 5 秒内自动生效（`idle_seconds` 除外，改它要重启服务）：
 
 ```toml
 server = "https://zaigan.xxx.workers.dev"
 token  = "..."            # 和 Worker 的 PUSH_TOKEN 一致
-idle_seconds = 300
-music = true
+idle_seconds = 300        # 多久没碰键鼠算「暂时不在电脑边」
+music = true              # 是否上报正在播放的音乐
 
-# 标题里出现这些就只显示应用名
-redact = ["(?i)银行|password|密码"]
+# 标题里出现这些词，就只显示应用名
+redact = ["(?i)银行|密码|password"]
 
 # 改显示的应用名（默认读 .desktop 里的中文名）
 [names]
 "org.gnome.nautilus" = "文件管理"
 
-# 自己的规则排在内置规则前面，第一个匹配的生效
+# 自己的规则，排在内置规则前面，第一条匹配的生效
 [[rule]]
-app_id = "^QQ$"
-kind = "chat"
-show = "none"      # title / app / none
+app_id = "(?i)^qq$"       # 正则，(?i) 忽略大小写；app_id 用 zaigan preview 看
+title  = "..."            # 可选，标题也要匹配
+kind   = "chat"           # work study meeting create media music game chat browse other
+app    = "QQ"             # 可选，显示的应用名
+show   = "none"           # title = 显示标题，app = 只显示应用名，none = 连应用名都藏
+strip  = " - QQ$"         # 可选，从标题里删掉的部分
 ```
 
-内置规则见 `agent/src/default_rules.toml`：聊天软件和终端只显示应用名，密码管理器全藏，浏览器隐私窗口只显示“浏览器”，B站 / YouTube 识别成“在看”。
+内置规则在 [`agent/src/default_rules.toml`](agent/src/default_rules.toml)。
 
-## 装了新应用 / 新游戏
+### 装了新应用 / 新游戏
 
-- 不用重启：切到一个没见过的窗口时，会自动重新扫一遍 `.desktop` 拿到中文名（最多 30 秒一次）。
-- Steam 游戏（`steam_app_*`）和 Wine/Proton 跑的 `.exe` 自动算“在玩”。
-- 其他没有规则匹配的应用算“在用 xxx”，**会显示窗口标题**。不放心就先 `zaigan preview` 看一眼，再在 `config.toml` 里加一条规则。
-- `config.toml` 保存后 5 秒内自动生效（`idle_seconds` 除外，那个要重启服务）。
+- 不用重启：切到一个没见过的窗口时，会自动重新扫一遍 `.desktop` 拿到名字（最多 30 秒一次）。
+- Steam 游戏（`steam_app_*`）和 Wine/Proton 跑的 `.exe` 自动算「在玩」。
+- 其他没有规则匹配的应用显示为「在用 xxx」，**并且会带上窗口标题**。不放心就先 `zaigan preview` 看一眼，再加一条 `show = "app"` 的规则。
 
-## 部署
+## 给看的人
+
+| 地址 | 内容 |
+|---|---|
+| `/` | 浏览器打开是网页；`curl` / `wget` / `httpie` 打开是彩色文本 |
+| `/txt` | 强制文本；加 `?color=0` 去掉颜色 |
+| `/json` | 原始数据（当前状态、留言、24 小时时间线） |
+
+不想公开的话，给 Worker 加一个 `VIEW_KEY` secret（`npx wrangler secret put VIEW_KEY`），之后链接要带 `?k=你的密钥` 才能看。
+
+## 常见问题
+
+**国内打不开 `*.workers.dev`？** 这个域名在国内被 DNS 污染，不挂代理基本打不开，agent 推送也可能偶尔失败（会自动 15 秒后重试，3 分钟内有一次成功就不会显示离线）。想让国内朋友直连，给 Worker 绑一个自己的域名（Cloudflare 控制台 → Worker → 设置 → 域和路由）。
+
+**开机会自动启动吗？** 会。服务挂在 `graphical-session.target` 上，niri 通过 systemd 启动时会自动拉起；退出 niri 时一起停。
+
+**支持别的窗口管理器吗？** 目前只读 niri 的事件流。空闲检测用的是通用的 `ext-idle-notify-v1` 协议，换成别的合成器主要是改「读窗口」那一部分，欢迎 PR。
+
+## 工作原理
 
 ```
-cd worker
-npx wrangler login
-npx wrangler deploy
-npx wrangler secret put PUSH_TOKEN       # 可选：npx wrangler secret put VIEW_KEY
-
-cd ../agent && cargo build --release
-install -Dm755 target/release/zaigan ~/.local/bin/zaigan
-install -Dm644 ../zaigan.service ~/.config/systemd/user/zaigan.service
-systemctl --user enable --now zaigan
+niri event-stream ──┐
+ext-idle-notify ────┼──> zaigan（Rust，本地）──分类 + 脱敏──> Cloudflare Worker ──> 网页 / curl / JSON
+MPRIS（busctl）─────┘                                        └─ SQLite Durable Object：当前状态 + 48 小时时间线
 ```
+
+- `agent/`：本地常驻程序。`niri msg --json event-stream` 拿聚焦窗口，Wayland `ext-idle-notify-v1` 判断空闲（会尊重视频播放器的 idle inhibitor，看视频不算离开），`busctl` 读 MPRIS。
+- `worker/`：Cloudflare Worker，负责鉴权、存储、渲染网页和文本视图。3 分钟没收到心跳就显示离线。
+- `install.sh`：一键安装 / 更新 / 卸载。
+
+开发相关的约定见 [AGENTS.md](AGENTS.md)。
 
 ## 许可
 

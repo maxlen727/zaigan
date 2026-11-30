@@ -430,12 +430,16 @@ fn now_playing() -> Option<Music> {
 
 /* ---------------- 网络 ---------------- */
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(10)))
-        .user_agent("zaigan-agent/0.1")
-        .build()
-        .into()
+/// 全局复用一个 HTTP 客户端，保持连接，省掉每次推送的 TLS 握手。
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .user_agent(concat!("zaigan-agent/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into()
+    })
 }
 
 fn post(cfg: &Config, path: &str, body: &Value) -> Res<String> {

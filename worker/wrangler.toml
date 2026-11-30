@@ -3,8 +3,8 @@ main = "src/index.js"
 compatibility_date = "2026-09-01"
 
 [vars]
-# 网站名
-SITE_NAME = "心心绪在干吗"
+# 网站名，显示在网页标题和终端输出里
+SITE_NAME = "在干吗"
 # 时区（用于时间线和时间显示）
 TZ = "Asia/Shanghai"
 
@@ -16,6 +16,6 @@ class_name = "Presence"
 tag = "v1"
 new_sqlite_classes = ["Presence"]
 
-# 秘密值（不写在这里）：
-#   PUSH_TOKEN  本地 agent 推送用      -> npx wrangler secret put PUSH_TOKEN
-#   VIEW_KEY    可选，设了之后朋友要带 ?k=xxx 才能看
+# 秘密值不写在这里（模板见 .dev.vars.example）：
+#   PUSH_TOKEN  本地 agent 推送用的密钥（必填）
+#   VIEW_KEY    可选，设了之后看的人要在链接后面带 ?k=xxx

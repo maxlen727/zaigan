@@ -167,7 +167,7 @@ const pad = (s, w) => s + " ".repeat(Math.max(1, w - width(s)));
 
 function textView(s, env, color) {
   const c = color ? C : Object.fromEntries(Object.keys(C).map((k) => [k, ""]));
-  const site = env.SITE_NAME || "心心绪在干吗";
+  const site = env.SITE_NAME || "在干吗";
   const L = [];
   const row = (k, v) => L.push(`  ${c.d}${pad(k, 8)}${c.r}${v}`);
   L.push("");
@@ -249,7 +249,7 @@ export default {
       return new Response("需要访问密钥：在链接后面加 ?k=...\n", { status: 403 });
     }
 
-    const site = env.SITE_NAME || "心心绪在干吗";
+    const site = env.SITE_NAME || "在干吗";
     if (url.pathname === "/api/status" || url.pathname === "/json") {
       return json({ site, tz: env.TZ, ...(await stub.status()) });
     }

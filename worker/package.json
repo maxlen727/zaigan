@@ -1,14 +1,28 @@
 {
-  "name": "worker",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "name": "zaigan-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "zaigan 的 Cloudflare Worker：接收本地 agent 推送，提供网页和 curl 视图",
+  "license": "MIT",
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
   },
-  "keywords": [],
-  "type": "commonjs",
   "devDependencies": {
     "wrangler": "^4.169.1"
+  },
+  "cloudflare": {
+    "bindings": {
+      "PUSH_TOKEN": {
+        "description": "本地 agent 推送用的密钥，随便生成一个长随机串，例如 `openssl rand -hex 24`。之后在 `~/.config/zaigan/config.toml` 里填同一个值。"
+      },
+      "SITE_NAME": {
+        "description": "网站名，显示在网页标题和终端输出里，例如「小明在干吗」。"
+      },
+      "TZ": {
+        "description": "时区，用于时间线和时间显示，例如 `Asia/Shanghai`。"
+      }
+    }
   }
 }

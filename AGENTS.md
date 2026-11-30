@@ -1,0 +1,84 @@
+# AGENTS.md
+
+给在这个仓库里干活的编程 Agent（和人）看的约定。面向用户的说明在 README.md。
+
+## 项目结构
+
+```
+agent/                  本地常驻程序（Rust，单个二进制）
+  src/main.rs           全部逻辑：配置、分类、niri 事件流、Wayland 空闲、MPRIS、推送、CLI
+  src/default_rules.toml 内置分类规则（include_str! 编进二进制）
+worker/                 Cloudflare Worker（纯 JS，无构建步骤）
+  src/index.js          路由、鉴权、Durable Object（SQLite）、活动句式表 KINDS、curl 文本视图
+  src/page.js           网页（单个 HTML 模板字符串，内联 CSS/JS）
+  wrangler.toml         Worker 配置；vars 只放通用默认值
+  .dev.vars.example     Deploy 按钮读它来提示填写 secret
+install.sh              一键安装 / 更新 / 卸载（agent + 可选部署 Worker）
+zaigan.service          systemd 用户服务，挂在 graphical-session.target
+```
+
+数据流：agent 发 `{kind, app, detail, music}` 到 `POST /api/push`（Bearer `PUSH_TOKEN`）→ Durable Object 存当前状态和时间线片段 → `GET /`、`/txt`、`/json` 渲染。**怎么把活动说成一句话（「在用 X 干活」）全部在 Worker 的 `KINDS` 里决定**，agent 只负责分类和脱敏。
+
+## 常用命令
+
+```bash
+# agent
+cargo build --release --manifest-path agent/Cargo.toml      # 必须零 warning
+agent/target/release/zaigan preview                          # 当前窗口会发出去什么
+agent/target/release/zaigan test <app_id> [标题]             # 测单条规则
+
+# worker（在 worker/ 下）
+npm install
+./node_modules/.bin/wrangler dev --port 8787 --ip 127.0.0.1  # 本地起服务
+./node_modules/.bin/wrangler deploy --var "SITE_NAME:<名字>"  # 部署
+
+# 脚本
+bash -n install.sh
+```
+
+## 本地验证
+
+改了 Worker：
+
+1. `worker/.dev.vars` 里写 `PUSH_TOKEN=xxx`（这个文件被 git 忽略）。
+2. 起 `wrangler dev`，用 curl 推几种典型状态，看文本和网页：
+   ```bash
+   T=xxx; P() { curl -s -X POST -H "authorization: Bearer $T" -d "$1" 127.0.0.1:8787/api/push; }
+   P '{"kind":"media","app":"B站","detail":"某个视频标题"}'
+   P '{"kind":"blank","app":"","detail":""}'
+   curl -s '127.0.0.1:8787/?color=0'
+   ```
+3. 网页至少看桌面宽度和 375px 手机宽度两种。
+
+改了 agent：`cargo build` 后用 `preview` / `test` 验证；涉及常驻逻辑的，装到 `~/.local/bin/zaigan` 后 `systemctl --user restart zaigan`，看 `journalctl --user -u zaigan`。
+
+改了规则：对一批真实 app_id 跑 `zaigan test`。可以从 `/usr/share/applications/*.desktop` 的文件名和 `StartupWMClass` 拿样本，注意别让宽泛的正则误伤（曾经 `obs` 匹配到 Obsidian、`eog` 匹配到 GeoGebra）。
+
+## 约定
+
+**隐私默认保守。** 新规则拿不准时用 `show = "app"`。聊天、AI 对话、终端、文件管理器、远程工具、会议软件不显示标题；时间线历史只存 `kind` 和 `app`；不上传 URL；`zaigan hide` 时只发 `kind = "hidden"`。不要加任何会把标题、路径、URL 写进长期存储的功能。
+
+**文案。** 界面全中文。活动句式是「在用 {应用} {动作}」「在 {网站} 看视频」「在玩 {游戏}」，没有应用名时用整句（「在发呆」「暂时不在电脑边」）。不要给用户贴「有空 / 在忙」这种判断标签，只描述在干什么。副标题前必须有说明它是什么的标签（「正在浏览的网页」「正在看的视频」）。
+
+**新增一种 kind** 要同时改：
+- `worker/src/index.js`：`KINDS`（pre / post / text / label / short / tl）和 `KIND_COLOR`，必要时加进文本视图的图例列表
+- `worker/src/page.js`：CSS 变量 `--k-<kind>`（浅色，深色模式需要的话也加）
+- `agent/src/default_rules.toml`：头部注释里的 kind 列表，以及对应规则
+- README 的配置说明
+
+**agent 保持轻。** 不引入异步运行时、不轮询窗口、不截图；新依赖要有充分理由。`RawConfig` 不要加 `deny_unknown_fields`：`install.sh` 会往同一个配置文件写 `site_name`，旧配置里也可能有已经废弃的字段。
+
+**仓库保持通用。** 不要把任何个人的站名、域名、Worker 地址、token 写进仓库。网站名的默认值是「在干吗」；个人部署用 `install.sh --deploy`，它从本机 `~/.config/zaigan/config.toml` 的 `site_name` 读取并用 `--var SITE_NAME:...` 注入。
+
+**secret。** `PUSH_TOKEN`、`VIEW_KEY` 只通过 `wrangler secret put` 设置；`.dev.vars` 和本机配置都不进 git。提交前 `git status` 看一眼。
+
+## 网络注意
+
+`*.workers.dev` 在中国大陆被 DNS 污染。在国内机器上测试线上 Worker 时，用 DoH 查真实 IP 再 `--resolve`：
+
+```bash
+IP=$(curl -s -H 'accept: application/dns-json' 'https://1.1.1.1/dns-query?name=<host>&type=A' | grep -oE '"data":"[0-9.]+"' | head -1 | cut -d'"' -f4)
+curl --resolve <host>:443:$IP https://<host>/txt
+```
+
+用 curl 检查网页 HTML 时记得带浏览器 UA（`-A Mozilla/5.0`），否则拿到的是文本视图。`wrangler deploy` 在国内偶尔 `fetch failed`，重试即可。
