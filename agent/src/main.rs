@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex_lite::Regex;
 
+mod guard;
 mod mask;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,6 +53,14 @@ struct RawConfig {
     /// 永远原样放行的值
     #[serde(default)]
     mask_allow: Vec<String>,
+    /// 本地模型脱敏：auto（找得到模型和 onnxruntime 就用）/ off
+    guard: Option<String>,
+    /// AstrLink Guard 模型目录，默认用 magpie 缓存里的
+    guard_model: Option<PathBuf>,
+    /// libonnxruntime.so 的路径，默认在系统常见位置找
+    onnxruntime: Option<PathBuf>,
+    /// 模型分数低于这个就不算（默认 0.8，模型发布者推荐值）
+    guard_min_score: Option<f32>,
     #[serde(default)]
     names: HashMap<String, String>,
     #[serde(default)]
@@ -87,6 +96,10 @@ struct Config {
     gamepad: bool,
     redact: Vec<Regex>,
     masker: mask::Masker,
+    guard_mode: String,
+    guard_model: Option<PathBuf>,
+    onnxruntime: Option<PathBuf>,
+    guard_min_score: f32,
     rules: Vec<Rule>,
     names: HashMap<String, String>,
     browser_suffix: Regex,
@@ -96,8 +109,13 @@ struct Config {
 const MAX_DETAIL: usize = 60;
 
 /// 脱敏：学校、地名、自定义关键词（见 mask.rs）。
-fn mask_text(cfg: &Config, s: &str) -> String {
-    cfg.masker.mask(s)
+/// model：是否也让本地模型找人名、地址、电话等（视频和音乐标题不用，见 classify）。
+fn mask_text(cfg: &Config, s: &str, model: bool) -> String {
+    let s = match guard::get() {
+        Some(g) if model && !s.is_empty() => g.mask(s),
+        _ => s.to_string(),
+    };
+    cfg.masker.mask(&s)
 }
 
 fn config_dir() -> PathBuf {
@@ -151,6 +169,10 @@ fn load_config() -> Res<Config> {
         music: raw.music.unwrap_or(true),
         gamepad: raw.gamepad.unwrap_or(true),
         redact: raw.redact.iter().map(|s| re(s)).collect::<Res<_>>()?,
+        guard_mode: raw.guard.unwrap_or_else(|| "auto".into()),
+        guard_model: raw.guard_model,
+        onnxruntime: raw.onnxruntime,
+        guard_min_score: raw.guard_min_score.unwrap_or(guard::DEFAULT_MIN_SCORE),
         masker: mask::Masker::new(
             &raw.mask,
             raw.mask_regex.iter().map(|s| re(s)).collect::<Res<_>>()?,
@@ -304,10 +326,11 @@ fn classify(cfg: &Config, win: Option<&Win>, idle: bool, hidden: bool, music: Op
     if detail.to_lowercase() == app.to_lowercase() {
         detail.clear();
     }
-    let detail = mask_text(cfg, &detail);
+    // 视频、音乐的标题是公开内容，里面的名字多半是明星、UP 主，不交给模型（否则「周杰伦 - 晴天」会变成「某人 - 晴天」）
+    let detail = mask_text(cfg, &detail, !matches!(kind.as_str(), "media" | "music"));
     let music = music
         .filter(|m| !cfg.redact.iter().any(|r| r.is_match(&m.title)))
-        .map(|m| (mask_text(cfg, &m.title), mask_text(cfg, &m.artist)))
+        .map(|m| (mask_text(cfg, &m.title, false), mask_text(cfg, &m.artist, false)))
         // 浏览器里放的视频也会出现在 MPRIS，跟窗口标题重复就不再单独显示
         .filter(|(t, _)| detail.is_empty() || !(detail.contains(t.as_str()) || t.contains(detail.as_str())))
         .map(|(t, a)| json!({ "title": t, "artist": a }));
@@ -715,6 +738,10 @@ fn post(cfg: &Config, path: &str, body: &Value) -> Res<String> {
 
 /* ---------------- 主循环 ---------------- */
 
+fn init_guard(cfg: &Config) -> String {
+    guard::init(&cfg.guard_mode, cfg.guard_model.as_deref(), cfg.onnxruntime.as_deref(), cfg.guard_min_score)
+}
+
 fn run(mut cfg: Config) -> Res<()> {
     let (tx, rx) = mpsc::channel();
     {
@@ -772,6 +799,7 @@ fn run(mut cfg: Config) -> Res<()> {
     }
     drop(tx);
     mask::persist_known(true);
+    eprintln!("{}", init_guard(&cfg));
 
     let idle_dur = |cfg: &Config| Duration::from_millis(cfg.idle_ms as u64);
     let mut win: Option<Win> = None;
@@ -908,6 +936,7 @@ fn usage() -> ! {
   zaigan run                               常驻运行
   zaigan preview                           打印现在会发出去的内容（不发送）
   zaigan test <app_id> [标题]              测试某个窗口会被分成什么类
+  zaigan test -                            从 stdin 批量测，一行一个「app_id<Tab>标题」
   zaigan note <留言> [--for 2h]             给朋友留一句话
   zaigan note --hidden [--for 2h]          服务器端隐身（窗口仍上传，只是不展示）
   zaigan clear                             清掉手动状态
@@ -928,10 +957,15 @@ fn main() {
 
 fn real_main() -> Res<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 模型 helper 不需要读配置、扫应用列表，直接进去
+    if args.first().map(String::as_str) == Some("guard-helper") {
+        guard::helper_main(&args[1..]);
+    }
     let cfg = load_config()?;
     match args.first().map(String::as_str).unwrap_or("run") {
         "run" => run(cfg),
         "preview" => {
+            eprintln!("{}", init_guard(&cfg));
             let o = Command::new("niri").args(["msg", "--json", "focused-window"]).output()?;
             let v: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
             let win = win_of(&v).map(|(_, w, _)| w);
@@ -943,12 +977,24 @@ fn real_main() -> Res<()> {
             Ok(())
         }
         "test" => {
+            eprintln!("{}", init_guard(&cfg));
             // zaigan test <app_id> [标题]：看某个窗口会被分成什么类
+            // zaigan test -：从 stdin 一行一个「app_id<Tab>标题」，批量测
+            let one = |app_id: String, title: String| {
+                let w = Win { app_id, title };
+                let r = classify(&cfg, Some(&w), false, false, None);
+                println!("{}\t{}\t{}\t{}", w.app_id, r["kind"].as_str().unwrap_or(""), r["app"].as_str().unwrap_or(""), r["detail"].as_str().unwrap_or(""));
+            };
             let app_id = args.get(1).cloned().unwrap_or_else(|| usage());
-            let title = args.get(2..).map(|t| t.join(" ")).unwrap_or_default();
-            let w = Win { app_id, title };
-            let rule = classify(&cfg, Some(&w), false, false, None);
-            println!("{}\t{}\t{}\t{}", w.app_id, rule["kind"].as_str().unwrap_or(""), rule["app"].as_str().unwrap_or(""), rule["detail"].as_str().unwrap_or(""));
+            if app_id == "-" {
+                for line in std::io::stdin().lock().lines() {
+                    let line = line?;
+                    let (a, t) = line.split_once('\t').unwrap_or((line.as_str(), ""));
+                    one(a.to_string(), t.to_string());
+                }
+            } else {
+                one(app_id, args.get(2..).map(|t| t.join(" ")).unwrap_or_default());
+            }
             Ok(())
         }
         "note" | "set" => {

@@ -36,8 +36,8 @@ agent 完全事件驱动：所有线程都阻塞在「等事件」上，没事�
 
 | 项目 | 实测 |
 |---|---|
-| 二进制 | 约 2.3 MB，单文件，没有运行时依赖 |
-| 内存 | agent 约 6.5 MB RSS，加上监听音乐的 `busctl monitor` 子进程约 5 MB |
+| 二进制 | 约 5 MB，单文件；可选的本地模型用系统的 onnxruntime，不打包 |
+| 内存 | agent 约 7 MB RSS，加上监听音乐的 `busctl monitor` 子进程约 5 MB；开了本地模型时，切窗口那几分钟里另有一个约 85 MB 的模型进程，闲置 5 分钟自动退出 |
 | 唤醒次数 | 闲着时 1 分钟醒 3 次左右（心跳 + 偶尔的窗口事件）；用手柄狂按（500 次/秒）时约每秒 1 次 |
 | CPU | 闲着时 1 分钟内累计 CPU 时间不到 1 毫秒；连续运行 15 小时总共 6 秒 |
 | 网络 | 窗口变化稳定 3 秒后推一次，另外每 60 秒一次心跳；每次几百字节，连接复用 |
@@ -169,6 +169,30 @@ strip  = " - QQ$"         # 可选，从标题里删掉的部分
 ```
 
 内置规则在 [`agent/src/default_rules.toml`](agent/src/default_rules.toml)。
+
+### 本地模型脱敏（可选）
+
+规则认得出学校和地名，但认不出人名、详细地址、电话、邮箱、生日。如果你装了 [magpie](https://github.com/yetone/magpie) 并开启了它的本地脱敏模型 **AstrLink Guard**，zaigan 会自动复用那份模型文件（`~/.cache/magpie/astrlink-guard/`），再叠一层：
+
+| 标题 | 只用规则 | 规则 + 模型 |
+|---|---|---|
+| 北京邮电大学 张伟 成绩单.pdf | 某大学 张伟 成绩单.pdf | 某大学 某人 成绩单.pdf |
+| 快递 北京市海淀区西土城路 10 号 | 快递 某市海淀区西土城路 10 号 | 快递 某地址 |
+| 联系电话 13812345678 | 原样 | 联系电话 某电话 |
+| 2005年3月12日出生证明.pdf | 原样 | 某天出生证明.pdf |
+
+- 需要系统装了 onnxruntime（Arch：`onnxruntime-cpu` 或 `onnxruntime-cuda`；其他发行版装对应的包，或在配置里写 `onnxruntime = "/path/to/libonnxruntime.so"`）。没有模型或 onnxruntime 时自动只用规则，日志里会说明原因。
+- 模型在单独的进程里跑：用到才启动，闲置 5 分钟退出，agent 自己始终是几 MB。每个新标题推理一次（约 4 毫秒），同一个标题不重复推理。
+- 视频和音乐的标题**不**交给模型：里面的名字多半是明星和 UP 主，换成「某人」反而没信息量。
+- 只按模型发布者推荐的 0.8 分以上算（和 magpie 一样），「王国的军队」这类不会被当成人名。
+- 不用 magpie 也行：从 Hugging Face 下载 `QuantumNous/astrlink-guard` 的 `model_int8.onnx`、`model_int8.onnx_data`、`tokenizer.json` 放进一个目录，在配置里写 `guard_model = "那个目录"`。
+
+```toml
+guard = "auto"            # auto：找得到就用；off：不用
+# guard_model = "..."     # 模型目录，默认用 magpie 缓存里的
+# onnxruntime = "..."     # libonnxruntime.so 路径，默认在常见位置找
+# guard_min_score = 0.8
+```
 
 ### 装了新应用 / 新游戏
 
