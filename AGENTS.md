@@ -8,6 +8,7 @@
 agent/                  本地常驻程序（Rust，单个二进制）
   src/main.rs           全部逻辑：配置、分类、niri 事件流、Wayland 空闲、MPRIS、推送、CLI
   src/default_rules.toml 内置分类规则（include_str! 编进二进制）
+  src/mask.rs           关键词脱敏：学校 / 地名 / 自定义关键词，带单元测试
 worker/                 Cloudflare Worker（纯 JS，无构建步骤）
   src/index.js          路由、鉴权、Durable Object（SQLite）、活动句式表 KINDS、curl 文本视图
   src/page.js           网页（单个 HTML 模板字符串，内联 CSS/JS）
@@ -51,6 +52,8 @@ bash -n install.sh
    ```
 3. 网页至少看桌面宽度和 375px 手机宽度两种。
 
+改了脱敏（`mask.rs`）：先在测试里加正例和反例，再改代码，`cargo test --manifest-path agent/Cargo.toml` 必须全过；误伤和漏网都要有用例兜住。
+
 改了 agent：`cargo build` 后用 `preview` / `test` 验证；`ZAIGAN_DEBUG=1 zaigan run` 会打印每次推送的内容和手柄事件（平时不打印，避免把应用名写进日志）。改了手柄检测：一边跑 `ZAIGAN_DEBUG=1 zaigan run`，一边 `python3 -I scripts/fakepad.py`，确认摇杆漂移不触发、推摇杆和按键触发；涉及常驻逻辑的，装到 `~/.local/bin/zaigan` 后 `systemctl --user restart zaigan`，看 `journalctl --user -u zaigan`。
 
 改了规则：对一批真实 app_id 跑 `zaigan test`。可以从 `/usr/share/applications/*.desktop` 的文件名和 `StartupWMClass` 拿样本，注意别让宽泛的正则误伤（曾经 `obs` 匹配到 Obsidian、`eog` 匹配到 GeoGebra）。
@@ -60,6 +63,8 @@ bash -n install.sh
 **隐私默认保守。** 新规则拿不准时用 `show = "app"`。聊天、AI 对话、终端、文件管理器、远程工具、会议软件不显示标题；时间线（`seg` 表）只存 `kind` 和 `app`；带标题的只有「刚刚在干吗」用的 `recent` 表，最多留 10 分钟（`RECENT_KEEP_MS`），收到隐身立刻清空；服务器端隐身期间收到的推送在 `push()` 里直接替换成 `hidden`，不落库。不上传 URL；`zaigan hide` 时只发 `kind = "hidden"`。不要加任何会把标题、路径、URL 写进长期存储的功能。
 
 **浏览器标题要当成隐私来源。** 浏览器的 app_id 只有一个，网站只能靠标题认，而社交网站、网页版 AI、网页邮箱、网页聊天的标题全是别人的帖子、对话名、邮件主题、邮箱地址。这类规则放在 `default_rules.toml` 最前面的「网页上的私密内容」一节，用 `show = "app"`，站名尽量用标题末尾 / 开头的固定后缀来认，避免误伤普通网页（曾经 `Line`、`Signal`、`Element` 误伤 MDN 和维基百科，`gmail` 被邮箱地址里的 `@gmail.com` 抢先匹配）。改完一定要用真实标题跑 `zaigan test zen "<标题> — Zen Browser"`，正反例都测。
+
+**脱敏的做法参考 magpie 的 `internal/redact`。** 分类型、每类可开关（误伤多的默认关）；白名单；认出来的地名记住（`~/.local/state/zaigan/known_names`，只有常驻运行时写），之后单独出现也换掉；学校名不记（「北京大学」的「北京」是地名）。不用一条大正则，从后缀往前找名字、遇到虚词停、常用词单独排除。不引入本地 NER 模型。
 
 **文案。** 界面全中文。活动句式是「在用 {应用} {动作}」「在 {网站} 看视频」「在玩 {游戏}」，没有应用名时用整句（「在发呆」「暂时不在电脑边」）。不要给用户贴「有空 / 在忙」这种判断标签，只描述在干什么。副标题前必须有说明它是什么的标签（「正在浏览的网页」「正在看的视频」）。
 

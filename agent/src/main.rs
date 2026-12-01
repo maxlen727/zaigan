@@ -16,6 +16,8 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex_lite::Regex;
+
+mod mask;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -38,6 +40,18 @@ struct RawConfig {
     gamepad: Option<bool>,
     #[serde(default)]
     redact: Vec<String>,
+    /// 自定义关键词（原样匹配、不分大小写），换成 ***
+    #[serde(default)]
+    mask: Vec<String>,
+    /// 自定义正则，换成 ***
+    #[serde(default)]
+    mask_regex: Vec<String>,
+    /// 按类型开关内置的学校 / 地名脱敏
+    #[serde(default)]
+    mask_kinds: HashMap<String, bool>,
+    /// 永远原样放行的值
+    #[serde(default)]
+    mask_allow: Vec<String>,
     #[serde(default)]
     names: HashMap<String, String>,
     #[serde(default)]
@@ -72,6 +86,7 @@ struct Config {
     music: bool,
     gamepad: bool,
     redact: Vec<Regex>,
+    masker: mask::Masker,
     rules: Vec<Rule>,
     names: HashMap<String, String>,
     browser_suffix: Regex,
@@ -79,6 +94,11 @@ struct Config {
 }
 
 const MAX_DETAIL: usize = 60;
+
+/// 脱敏：学校、地名、自定义关键词（见 mask.rs）。
+fn mask_text(cfg: &Config, s: &str) -> String {
+    cfg.masker.mask(s)
+}
 
 fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -131,6 +151,12 @@ fn load_config() -> Res<Config> {
         music: raw.music.unwrap_or(true),
         gamepad: raw.gamepad.unwrap_or(true),
         redact: raw.redact.iter().map(|s| re(s)).collect::<Res<_>>()?,
+        masker: mask::Masker::new(
+            &raw.mask,
+            raw.mask_regex.iter().map(|s| re(s)).collect::<Res<_>>()?,
+            &raw.mask_kinds,
+            &raw.mask_allow,
+        )?,
         rules,
         names,
         unread_prefix: re(r"^\(\d+\+?\)\s*")?,
@@ -278,15 +304,19 @@ fn classify(cfg: &Config, win: Option<&Win>, idle: bool, hidden: bool, music: Op
     if detail.to_lowercase() == app.to_lowercase() {
         detail.clear();
     }
-    // 太长的标题截短（推文、文章标题动辄上百字）
-    if detail.chars().count() > MAX_DETAIL {
-        detail = detail.chars().take(MAX_DETAIL - 1).collect::<String>() + "…";
-    }
+    let detail = mask_text(cfg, &detail);
     let music = music
         .filter(|m| !cfg.redact.iter().any(|r| r.is_match(&m.title)))
+        .map(|m| (mask_text(cfg, &m.title), mask_text(cfg, &m.artist)))
         // 浏览器里放的视频也会出现在 MPRIS，跟窗口标题重复就不再单独显示
-        .filter(|m| detail.is_empty() || !(detail.contains(&m.title) || m.title.contains(&detail)))
-        .map(|m| json!({ "title": m.title, "artist": m.artist }));
+        .filter(|(t, _)| detail.is_empty() || !(detail.contains(t.as_str()) || t.contains(detail.as_str())))
+        .map(|(t, a)| json!({ "title": t, "artist": a }));
+    // 太长的标题截短（推文、文章标题动辄上百字）
+    let detail = if detail.chars().count() > MAX_DETAIL {
+        detail.chars().take(MAX_DETAIL - 1).collect::<String>() + "…"
+    } else {
+        detail
+    };
     let kind = if (kind == "other" || kind == "blank") && music.is_some() { "music".to_string() } else { kind };
     json!({ "kind": kind, "app": app, "detail": detail, "music": music })
 }
@@ -741,6 +771,7 @@ fn run(mut cfg: Config) -> Res<()> {
         });
     }
     drop(tx);
+    mask::persist_known(true);
 
     let idle_dur = |cfg: &Config| Duration::from_millis(cfg.idle_ms as u64);
     let mut win: Option<Win> = None;
