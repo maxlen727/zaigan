@@ -65,7 +65,7 @@ bash -n install.sh
 
 **浏览器标题要当成隐私来源。** 浏览器的 app_id 只有一个，网站只能靠标题认，而社交网站、网页版 AI、网页邮箱、网页聊天的标题全是别人的帖子、对话名、邮件主题、邮箱地址。这类规则放在 `default_rules.toml` 最前面的「网页上的私密内容」一节，用 `show = "app"`，站名尽量用标题末尾 / 开头的固定后缀来认，避免误伤普通网页（曾经 `Line`、`Signal`、`Element` 误伤 MDN 和维基百科，`gmail` 被邮箱地址里的 `@gmail.com` 抢先匹配）。改完一定要用真实标题跑 `zaigan test zen "<标题> — Zen Browser"`，正反例都测。
 
-**脱敏的做法参考 magpie 的 `internal/redact`。** 分类型、每类可开关（误伤多的默认关）；白名单；认出来的地名记住（`~/.local/state/zaigan/known_names`，只有常驻运行时写），之后单独出现也换掉；学校名不记（「北京大学」的「北京」是地名）。不用一条大正则，从后缀往前找名字、遇到虚词停、常用词单独排除。本地 NER 模型只走 `guard.rs`，而且必须留在 helper 子进程里：agent 进程不能加载 onnxruntime（加载后卸不掉，常驻 40 MB 以上）。helper 用到才起、闲置 5 分钟退出（`ZAIGAN_GUARD_IDLE_SECS` 可调，测试用）；同一标题有缓存，主循环每次醒来重新分类时不能重复推理。模型只用在非 media / music 的标题上。验证模型相关改动：`printf 'org.kde.okular\t李娜的简历.pdf — Okular\n' | zaigan test -`，以及看 agent 和 helper 各自的 RSS。
+**脱敏的做法参考 magpie 的 `internal/redact`。** 分类型、每类可开关（误伤多的默认关）；白名单；认出来的地名记住（`~/.local/state/zaigan/known_names`，只有常驻运行时写），之后单独出现也换掉；学校名不记（「北京大学」的「北京」是地名）。不用一条大正则，从后缀往前找名字、遇到虚词停、常用词单独排除。本地 NER 模型只走 `guard.rs`，推理用 astrlink-rs（纯 Rust，钉在 `Cargo.toml` 里的一个提交上，升级前用一批真实标题对比结果），而且必须留在 helper 子进程里：模型加载后约 80 MB，放在 agent 进程里就常驻了（换 astrlink-rs 之前用 onnxruntime 时实测，卸载模型后仍有 40 MB 降不下来）。编译用 `RUSTFLAGS="-C target-cpu=native"`（`install.sh` 默认这么做），推理快约 7 倍。helper 用到才起、闲置 5 分钟退出（`ZAIGAN_GUARD_IDLE_SECS` 可调，测试用）；同一标题有缓存，主循环每次醒来重新分类时不能重复推理。模型只用在非 media / music 的标题上。验证模型相关改动：`printf 'org.kde.okular\t李娜的简历.pdf — Okular\n' | zaigan test -`，以及看 agent 和 helper 各自的 RSS。
 
 **文案。** 界面全中文。活动句式是「在用 {应用} {动作}」「在 {网站} 看视频」「在玩 {游戏}」，没有应用名时用整句（「在发呆」「暂时不在电脑边」）。不要给用户贴「有空 / 在忙」这种判断标签，只描述在干什么。副标题前必须有说明它是什么的标签（「正在浏览的网页」「正在看的视频」）。
 

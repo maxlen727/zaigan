@@ -152,9 +152,12 @@ install_agent() {
   need systemctl "需要 systemd 用户服务"
   need busctl "需要 systemd 的 busctl（读正在播放的音乐）"
   need cargo "装一下 Rust：https://rustup.rs"
+  need cc "装一下 gcc 或 clang（编译依赖里的 C 代码要用）"
 
   say "编译 agent（第一次大约一分钟）"
-  cargo build --release --locked --quiet --manifest-path "$SRC/agent/Cargo.toml"
+  # 在本机编译，可以放心用本机 CPU 的指令集：本地模型推理快好几倍（实测 20 ms → 3 ms 一条）
+  RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}" \
+    cargo build --release --locked --quiet --manifest-path "$SRC/agent/Cargo.toml"
   install -Dm755 "$SRC/agent/target/release/zaigan" "$BIN"
   install -Dm644 "$SRC/zaigan.service" "$UNIT"
 

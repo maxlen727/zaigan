@@ -1,12 +1,12 @@
 //! 可选：用本地的 AstrLink Guard 模型找标题里的人名、地址、电话、邮箱、生日。
 //!
-//! 模型是 QuantumNous/astrlink-guard（Apache-2.0），37 MB 的 int8 ONNX 词元分类器，中英文都认。
-//! 装了 magpie 并开过它的本地脱敏，模型就已经在 ~/.cache/magpie/astrlink-guard/<版本>/ 里，这里直接读那份文件，
-//! 不重新下载、也不碰 magpie 本身。onnxruntime 用系统装的动态库，没有就整个功能跳过，回退到规则。
+//! 模型是 QuantumNous/astrlink-guard（Apache-2.0），37 MB 的 int8 词元分类器，中英文都认。
+//! 推理用 nowledge-co/astrlink-rs（MIT）：纯 Rust 实现，网络和滑动窗口算法移植自 magpie，不需要 onnxruntime，
+//! 加载前校验模型文件的 SHA-256。装了 magpie 并开过它的本地脱敏，模型就已经在
+//! ~/.cache/magpie/astrlink-guard/<版本>/ 里，这里直接读那份文件，不重新下载、也不碰 magpie 本身。
 //!
 //! 模型跑在单独的 helper 进程里（`zaigan guard-helper`，同一个二进制），和 magpie 跑它另一个模型的做法一样：
-//! 用到时才启动，通过管道一行进一行出，闲置 5 分钟就让它退出。这样 agent 自己从不加载 onnxruntime，
-//! 闲着时内存还是原来那几 MB；onnxruntime 出了问题也只会挂掉 helper。
+//! 用到时才启动，通过管道一行进一行出，闲置 5 分钟就让它退出。模型进程约 80 MB，agent 自己闲着时还是几 MB。
 //!
 //! 它不认学校和单独的地名，那部分仍然由 mask.rs 的规则负责；两者叠加使用。
 
@@ -46,141 +46,63 @@ fn find_model_dir() -> Option<PathBuf> {
     dirs.pop().map(|(_, p)| p)
 }
 
-fn find_lib() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH") {
-        return Some(PathBuf::from(p));
-    }
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    [
-        PathBuf::from("/usr/lib/libonnxruntime.so"),
-        PathBuf::from("/usr/lib64/libonnxruntime.so"),
-        PathBuf::from("/usr/local/lib/libonnxruntime.so"),
-        PathBuf::from("/usr/lib/x86_64-linux-gnu/libonnxruntime.so"),
-        home.join(".local/lib/libonnxruntime.so"),
-    ]
-    .into_iter()
-    .find(|p| p.exists())
-}
-
 /* ================ helper 进程：真正加载模型、做推理 ================ */
 
 mod model {
-    use ort::session::Session;
-    use ort::value::Tensor;
+    use astrlink::{Cancellation, Category, Model as Net, Options, Session};
     use std::path::Path;
-    use tokenizers::Tokenizer;
 
-    /// 模型输出的 BIO 标签，按输出下标（和 magpie internal/pii/guard 一致）
-    const LABELS: &[&str] = &[
-        "O", "B-email", "I-email", "B-phone", "I-phone", "B-account", "I-account", "B-payment_card", "I-payment_card",
-        "B-ip_address", "I-ip_address", "B-url", "I-url", "B-common_secret", "I-common_secret", "B-private_address",
-        "I-private_address", "B-private_date", "I-private_date", "B-private_person", "I-private_person",
-    ];
-
-    fn stand_in(kind: &str) -> &'static str {
-        match kind {
-            "private_person" => "某人",
-            "private_address" => "某地址",
-            "phone" => "某电话",
-            "email" => "某邮箱",
-            "private_date" => "某天",
+    fn stand_in(c: Category) -> &'static str {
+        match c {
+            Category::PrivatePerson => "某人",
+            Category::PrivateAddress => "某地址",
+            Category::Phone => "某电话",
+            Category::Email => "某邮箱",
+            Category::PrivateDate => "某天",
             _ => "***",
         }
     }
 
     pub struct Model {
         session: Session,
-        tok: Tokenizer,
         min: f32,
-        _env: ort::environment::Environment,
+        _net: Net,
     }
 
     impl Model {
-        pub fn open(dir: &Path, lib: &Path, min: f32) -> Result<Model, String> {
-            let env = ort::init_from(lib)
-                .map_err(|e| format!("加载 {} 失败: {e}", lib.display()))?
-                .with_name("zaigan")
-                .build()
-                .map_err(|e| format!("onnxruntime 初始化失败: {e}"))?;
-            let tok = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("读分词器失败: {e}"))?;
-            let bad = |e: &dyn std::fmt::Display| format!("读模型失败: {e}");
-            let mut builder = Session::builder(&env).map_err(|e| bad(&e))?.with_intra_threads(1).map_err(|e| bad(&e))?;
-            let session = builder.commit_from_file(dir.join("model_int8.onnx")).map_err(|e| bad(&e))?;
-            Ok(Model { session, tok, min, _env: env })
-        }
-
-        /// 模型认出的片段：[起, 止) 字节偏移、类别、最低分
-        fn spans(&mut self, text: &str) -> Vec<(usize, usize, &'static str, f32)> {
-            let Ok(enc) = self.tok.encode(text, true) else { return vec![] };
-            let n = enc.get_ids().len();
-            if n == 0 {
-                return vec![];
-            }
-            let as_i64 = |v: &[u32]| v.iter().map(|&x| x as i64).collect::<Vec<_>>();
-            let (Ok(ids), Ok(mask), Ok(types)) = (
-                Tensor::from_array(([1usize, n], as_i64(enc.get_ids()))),
-                Tensor::from_array(([1usize, n], as_i64(enc.get_attention_mask()))),
-                Tensor::from_array(([1usize, n], as_i64(enc.get_type_ids()))),
-            ) else {
-                return vec![];
-            };
-            let Ok(outputs) = self.session.run(ort::inputs!["input_ids" => ids, "attention_mask" => mask, "token_type_ids" => types]) else {
-                return vec![];
-            };
-            let Ok((_, logits)) = outputs[0].try_extract_tensor::<f32>() else { return vec![] };
-            let k = LABELS.len();
-            let mut out: Vec<(usize, usize, &'static str, f32)> = Vec::new();
-            let mut open = false;
-            for (t, &(a, b)) in enc.get_offsets().iter().enumerate() {
-                if a == b || (t + 1) * k > logits.len() {
-                    continue;
-                }
-                let row = &logits[t * k..(t + 1) * k];
-                let max = row.iter().cloned().fold(f32::MIN, f32::max);
-                let sum: f32 = row.iter().map(|x| (x - max).exp()).sum();
-                let (best, &v) = row.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap();
-                let p = (v - max).exp() / sum;
-                let tag = LABELS[best];
-                if tag == "O" {
-                    open = false;
-                    continue;
-                }
-                let kind = &tag[2..];
-                match out.last_mut() {
-                    Some(last) if open && !tag.starts_with('B') && last.2 == kind => {
-                        last.1 = b;
-                        last.3 = last.3.min(p);
-                    }
-                    _ => {
-                        out.push((a, b, kind, p));
-                        open = true;
-                    }
-                }
-            }
-            out.retain(|s| s.3 >= self.min && text.is_char_boundary(s.0) && text.is_char_boundary(s.1));
-            out
+        pub fn open(dir: &Path, min: f32) -> Result<Model, String> {
+            // 标题都很短：一个线程、一次一条就够，限制输入长度防意外
+            let opts = Options { workers: 1, max_in_flight: 1, max_bytes: 4096, max_tokens: 1024 };
+            let net = Net::load(dir, opts).map_err(|e| format!("读模型失败（版本不对或文件损坏）: {e}"))?;
+            let session = net.session(64).map_err(|e| format!("读模型失败: {e}"))?;
+            Ok(Model { session, min, _net: net })
         }
 
         pub fn mask(&mut self, text: &str) -> String {
+            let Ok(scan) = self.session.scan(text, self.min, &Cancellation::default()) else {
+                return text.to_string();
+            };
             let mut s = text.to_string();
-            for (a, b, kind, _) in self.spans(text).into_iter().rev() {
-                s.replace_range(a..b, stand_in(kind));
+            let mut spans: Vec<_> = scan.spans.into_iter().filter(|sp| text.is_char_boundary(sp.bytes.start) && text.is_char_boundary(sp.bytes.end)).collect();
+            spans.sort_by_key(|sp| std::cmp::Reverse(sp.bytes.start));
+            for sp in spans {
+                s.replace_range(sp.bytes.clone(), stand_in(sp.category));
             }
             s
         }
     }
 }
 
-/// `zaigan guard-helper --model <目录> --lib <libonnxruntime.so> --min <分数>`：
+/// `zaigan guard-helper --model <目录> --min <分数>`：
 /// 第一行回 `ok` 或 `err <原因>`，之后每读一行标题就回一行脱敏后的标题，stdin 关了就退出。
 pub fn helper_main(args: &[String]) -> ! {
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let (Some(dir), Some(lib)) = (arg("--model"), arg("--lib")) else {
-        println!("err guard-helper 需要 --model 和 --lib");
+    let Some(dir) = arg("--model") else {
+        println!("err guard-helper 需要 --model");
         std::process::exit(2);
     };
     let min = arg("--min").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_MIN_SCORE);
-    let mut model = match model::Model::open(Path::new(&dir), Path::new(&lib), min) {
+    let mut model = match model::Model::open(Path::new(&dir), min) {
         Ok(m) => m,
         Err(e) => {
             println!("err {}", e.replace('\n', " "));
@@ -207,14 +129,12 @@ struct Helper {
 }
 
 impl Helper {
-    fn spawn(dir: &Path, lib: &Path, min: f32) -> Result<Helper, String> {
+    fn spawn(dir: &Path, min: f32) -> Result<Helper, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut proc = Command::new(exe)
             .arg("guard-helper")
             .arg("--model")
             .arg(dir)
-            .arg("--lib")
-            .arg(lib)
             .arg("--min")
             .arg(min.to_string())
             .stdin(Stdio::piped())
@@ -251,7 +171,6 @@ impl Helper {
 
 pub struct Guard {
     dir: PathBuf,
-    lib: PathBuf,
     min: f32,
     /// 同一个标题只问一次：主循环每次醒来都会重新分类，标题没变就直接用上次的结果
     memo: Mutex<HashMap<String, String>>,
@@ -262,8 +181,8 @@ pub struct Guard {
 
 static GUARD: OnceLock<Option<Guard>> = OnceLock::new();
 
-/// 启动时调用一次：找模型和 onnxruntime，起一次 helper 确认能用。返回一句说明状态的话。
-pub fn init(mode: &str, model_dir: Option<&Path>, lib: Option<&Path>, min: f32) -> String {
+/// 启动时调用一次：找模型，起一次 helper 确认能用。返回一句说明状态的话。
+pub fn init(mode: &str, model_dir: Option<&Path>, min: f32) -> String {
     let msg = std::cell::RefCell::new(String::new());
     let mut fresh = false;
     GUARD.get_or_init(|| {
@@ -277,16 +196,11 @@ pub fn init(mode: &str, model_dir: Option<&Path>, lib: Option<&Path>, min: f32) 
             set("本地模型脱敏：没启用，只用规则（没找到模型：装 magpie 并开启它的本地脱敏模型，或在 config 里写 guard_model）".into());
             return None;
         };
-        let Some(lib) = lib.map(Path::to_path_buf).or_else(find_lib) else {
-            set("本地模型脱敏：没启用，只用规则（没找到 libonnxruntime.so：装系统的 onnxruntime，或在 config 里写 onnxruntime）".into());
-            return None;
-        };
-        match Helper::spawn(&dir, &lib, min) {
+        match Helper::spawn(&dir, min) {
             Ok(h) => {
                 set(format!("本地模型脱敏：已启用 AstrLink Guard（{}，在独立进程里跑，闲置后自动退出）", dir.display()));
                 Some(Guard {
                     dir,
-                    lib,
                     min,
                     memo: Mutex::new(HashMap::new()),
                     helper: Mutex::new(Some(h)),
@@ -343,7 +257,7 @@ impl Guard {
         *self.used.lock().unwrap() = Instant::now();
         let mut slot = self.helper.lock().unwrap();
         if slot.is_none() {
-            match Helper::spawn(&self.dir, &self.lib, self.min) {
+            match Helper::spawn(&self.dir, self.min) {
                 Ok(h) => {
                     *slot = Some(h);
                     self.wake.notify_one();

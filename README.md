@@ -36,7 +36,7 @@ agent 完全事件驱动：所有线程都阻塞在「等事件」上，没事�
 
 | 项目 | 实测 |
 |---|---|
-| 二进制 | 约 5 MB，单文件；可选的本地模型用系统的 onnxruntime，不打包 |
+| 二进制 | 约 5 MB，单文件，没有运行时依赖（本地模型推理也编进去了，纯 Rust） |
 | 内存 | agent 约 7 MB RSS，加上监听音乐的 `busctl monitor` 子进程约 5 MB；开了本地模型时，切窗口那几分钟里另有一个约 85 MB 的模型进程，闲置 5 分钟自动退出 |
 | 唤醒次数 | 闲着时 1 分钟醒 3 次左右（心跳 + 偶尔的窗口事件）；用手柄狂按（500 次/秒）时约每秒 1 次 |
 | CPU | 闲着时 1 分钟内累计 CPU 时间不到 1 毫秒；连续运行 15 小时总共 6 秒 |
@@ -181,16 +181,15 @@ strip  = " - QQ$"         # 可选，从标题里删掉的部分
 | 联系电话 13812345678 | 原样 | 联系电话 某电话 |
 | 2005年3月12日出生证明.pdf | 原样 | 某天出生证明.pdf |
 
-- 需要系统装了 onnxruntime（Arch：`onnxruntime-cpu` 或 `onnxruntime-cuda`；其他发行版装对应的包，或在配置里写 `onnxruntime = "/path/to/libonnxruntime.so"`）。没有模型或 onnxruntime 时自动只用规则，日志里会说明原因。
-- 模型在单独的进程里跑：用到才启动，闲置 5 分钟退出，agent 自己始终是几 MB。每个新标题推理一次（约 4 毫秒），同一个标题不重复推理。
+- 推理用 [astrlink-rs](https://github.com/nowledge-co/astrlink-rs)：纯 Rust，算法移植自 magpie，不需要装 onnxruntime。加载前会校验模型文件的 SHA-256，版本不对或文件损坏就拒绝加载。没有模型或校验不过时自动只用规则，日志里会说明原因。
+- 模型在单独的进程里跑：用到才启动，闲置 5 分钟退出，agent 自己始终是几 MB。每个新标题推理一次（`install.sh` 按本机 CPU 指令集编译，约 3 毫秒；通用编译约 20 毫秒），同一个标题不重复推理。
 - 视频和音乐的标题**不**交给模型：里面的名字多半是明星和 UP 主，换成「某人」反而没信息量。
 - 只按模型发布者推荐的 0.8 分以上算（和 magpie 一样），「王国的军队」这类不会被当成人名。
-- 不用 magpie 也行：从 Hugging Face 下载 `QuantumNous/astrlink-guard` 的 `model_int8.onnx`、`model_int8.onnx_data`、`tokenizer.json` 放进一个目录，在配置里写 `guard_model = "那个目录"`。
+- 不用 magpie 也行：从 Hugging Face 下载 `QuantumNous/astrlink-guard` 在 revision `7216b6a3b897` 的 `int8/` 下的 `model_int8.onnx`、`model_int8.onnx_data`、`tokenizer.json` 放进一个目录（或者用 astrlink-rs 仓库里的 `tools/download.py`），在配置里写 `guard_model = "那个目录"`。必须是这个版本，其他版本会校验失败。
 
 ```toml
 guard = "auto"            # auto：找得到就用；off：不用
 # guard_model = "..."     # 模型目录，默认用 magpie 缓存里的
-# onnxruntime = "..."     # libonnxruntime.so 路径，默认在常见位置找
 # guard_min_score = 0.8
 ```
 

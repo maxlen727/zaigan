@@ -53,12 +53,10 @@ struct RawConfig {
     /// 永远原样放行的值
     #[serde(default)]
     mask_allow: Vec<String>,
-    /// 本地模型脱敏：auto（找得到模型和 onnxruntime 就用）/ off
+    /// 本地模型脱敏：auto（找得到模型就用）/ off
     guard: Option<String>,
     /// AstrLink Guard 模型目录，默认用 magpie 缓存里的
     guard_model: Option<PathBuf>,
-    /// libonnxruntime.so 的路径，默认在系统常见位置找
-    onnxruntime: Option<PathBuf>,
     /// 模型分数低于这个就不算（默认 0.8，模型发布者推荐值）
     guard_min_score: Option<f32>,
     #[serde(default)]
@@ -98,7 +96,6 @@ struct Config {
     masker: mask::Masker,
     guard_mode: String,
     guard_model: Option<PathBuf>,
-    onnxruntime: Option<PathBuf>,
     guard_min_score: f32,
     rules: Vec<Rule>,
     names: HashMap<String, String>,
@@ -171,7 +168,6 @@ fn load_config() -> Res<Config> {
         redact: raw.redact.iter().map(|s| re(s)).collect::<Res<_>>()?,
         guard_mode: raw.guard.unwrap_or_else(|| "auto".into()),
         guard_model: raw.guard_model,
-        onnxruntime: raw.onnxruntime,
         guard_min_score: raw.guard_min_score.unwrap_or(guard::DEFAULT_MIN_SCORE),
         masker: mask::Masker::new(
             &raw.mask,
@@ -739,7 +735,7 @@ fn post(cfg: &Config, path: &str, body: &Value) -> Res<String> {
 /* ---------------- 主循环 ---------------- */
 
 fn init_guard(cfg: &Config) -> String {
-    guard::init(&cfg.guard_mode, cfg.guard_model.as_deref(), cfg.onnxruntime.as_deref(), cfg.guard_min_score)
+    guard::init(&cfg.guard_mode, cfg.guard_model.as_deref(), cfg.guard_min_score)
 }
 
 fn run(mut cfg: Config) -> Res<()> {
